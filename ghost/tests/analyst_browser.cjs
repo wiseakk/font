@@ -42,6 +42,15 @@ async function main() {
       }
       const nav = name => page.getByRole("navigation").getByRole("button", {name, exact: true}).click();
       await page.goto(base);
+      if (width === 360) {
+        await nav("Аналитик");
+        await page.getByText("Доступны локальные модели GGUF.", {exact: true}).waitFor();
+        await page.getByLabel("Вопрос о сети").fill("Что такое DNS?");
+        await page.getByRole("button", {name: "Спросить", exact: true}).click();
+        await page.locator(".answer-markdown strong").getByText("DNS", {exact: true}).waitFor();
+        await page.getByRole("button", {name: "Новый диалог", exact: true}).click();
+        await nav("Обзор");
+      }
       await page.getByRole("button", {name: "Анализировать сеть", exact: true}).click();
       await page.getByText("Отчёт обновлён.", {exact: true}).waitFor();
       await page.getByText("Что требует сверки", {exact: true}).waitFor();
@@ -75,16 +84,29 @@ async function main() {
       await page.getByRole("button", {name: "Импортировать", exact: true}).click();
       await page.getByText(/Добавлено записей/).waitFor();
       await nav("Аналитик");
-      await page.getByRole("button", {name: "Найти модели", exact: true}).click();
       await page.getByText("Доступны локальные модели GGUF.", {exact: true}).waitFor();
+      await shot("analyst-start");
       await page.getByLabel("Модель Ollama").selectOption("fixture:local");
+      await page.getByLabel("Устройство").selectOption({label: "Принтер A · 192.0.2.40"});
+      await page.getByText("Контекст, приватность и длина", {exact: true}).click();
+      await page.getByLabel("Размер контекста").selectOption("16384");
+      await page.getByLabel("Длина ответа").selectOption("2048");
       await page.getByLabel("Вопрос о сети").fill("Что известно о маршрутизации?");
       await page.getByRole("button", {name: "Спросить", exact: true}).click();
-      await page.getByRole("heading", {name: "Ответ локальной модели", exact: true}).waitFor();
+      await page.locator(".answer-markdown strong").getByText("Маршрут", {exact: true}).waitFor();
+      await page.getByText("Модель продолжает ответ…", {exact: true}).waitFor();
       await page.getByRole("button", {name: "Показать доказательства", exact: true}).first().click();
       await page.getByRole("dialog").waitFor();
       await page.getByRole("button", {name: "Закрыть", exact: true}).click();
+      await page.getByRole("button", {name: "Повторить ответ", exact: true}).waitFor();
+      await page.locator(".user-question").last().evaluate(card => card.scrollIntoView({block: "start"}));
       await shot("analyst");
+      await page.getByLabel("Вопрос о сети").fill("А почему?");
+      await page.getByRole("button", {name: "Спросить", exact: true}).click();
+      await page.getByText(/Уточнение к предыдущему вопросу/).waitFor();
+      await page.getByRole("button", {name: "Повторить ответ", exact: true}).click();
+      await page.getByText(/Уточнение к предыдущему вопросу/).waitFor();
+      await page.getByRole("button", {name: "Повторить ответ", exact: true}).waitFor();
       await page.getByLabel("Вопрос о сети").fill("Проверка отмены");
       await page.getByRole("button", {name: "Спросить", exact: true}).click();
       await page.getByRole("button", {name: "Отменить", exact: true}).click();
@@ -92,12 +114,12 @@ async function main() {
       await page.getByLabel("Модель Ollama").selectOption("");
       await page.getByLabel("Вопрос о сети").fill("Сколько учтено узлов?");
       await page.getByRole("button", {name: "Спросить", exact: true}).click();
-      await page.getByText(/В выборке учтено \d+ узлов/).waitFor();
+      await page.getByText(/Учтено узлов в выборке:/).last().waitFor();
       await context.close();
     }
     assert.deepEqual(errors, []);
     assert.deepEqual(forbidden, []);
-    console.log("Chromium: анализ, карта, импорт, сравнение, доказательства, отмена и ответы без модели в 360×740, 390×844 и 1920×1080.");
+    console.log("Chromium: анализ, карта, импорт, сравнение, Markdown, ссылки, поток, история, повтор и отмена в 360×740, 390×844 и 1920×1080.");
   } finally {
     if (browser) await browser.close();
     process.kill("SIGINT");

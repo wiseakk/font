@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'linux'))
 from analyst import Server, State
 from analyst_model import LocalOllama
 from test_infrastructure import fixture_bundle, report
-from test_model import Handler, MockProcess
+from test_model import Handler
 
 snapshot, reports = fixture_bundle()
 reports += report('inventory', 'Fixture review', [
@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory() as folder, ThreadingHTTPServer(('127.0.0.1', 
     fake.received = threading.Event()
     threading.Thread(target=fake.serve_forever, kwargs={'poll_interval': .05}, daemon=True).start()
     try:
-        local = LocalOllama(MockProcess(), fake.server_port)
+        local = LocalOllama(fake.server_port)
         state = State(Path(folder) / 'snapshots', reports, local, lambda: snapshot)
         with Server(0, state) as server:
             print(f'http://127.0.0.1:{server.server_port}/', flush=True)

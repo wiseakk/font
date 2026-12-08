@@ -29,7 +29,10 @@ let section = "report", report = null, saved = [], modelList = [], imported = 0;
 let busy = false, importMessage = "", stateMessage = "", modelMessage = "", comparison = null, comparisonId = "";
 let graphRole = "", search = "", selected = "", camera = null;
 let taskId = "", thread = [], waiting = false, priorId = "";
-let modelId = localStorage.getItem("ghost-intel-model") || "";
+let modelId = localStorage.getItem("ghost-intel-model");
+let contextTokens = Number(localStorage.getItem("ghost-intel-context")) || 8192;
+let responseTokens = Number(localStorage.getItem("ghost-intel-length")) || 1024;
+let privacy = "masked", contextDevice = "", modelsChecked = false;
 let level = 30;
 const openGroups = new Set();
 
@@ -83,7 +86,8 @@ function go(next) {
   section = next;
   scroll.scrollTop = 0;
   render();
-  if (next === "data") refreshSaved();
+  if (next === "data" || next === "chat") refreshSaved();
+  if (next === "chat" && !modelsChecked) updateModels();
 }
 function textTime(value) {
   const time = Date.parse(value);
@@ -270,7 +274,11 @@ function selectedCard(device) {
     }
     box.append(links);
   }
-  box.append(proofButton(device.evidence.slice(0, 30)));
+  box.append(proofButton(device.evidence.slice(0, 30)), button("Спросить об этом узле", () => {
+    contextDevice = device.id;
+    questionDraft = "Что можно сказать об этом устройстве?";
+    go("chat");
+  }));
   return box;
 }
 function mapView(target) {
@@ -425,19 +433,22 @@ function modelPicker() {
   return select;
 }
 async function updateModels() {
+  modelsChecked = true;
   try {
     const stack = await request("models");
     modelList = stack.models;
+    if (modelId === null || (modelId && !modelList.some(model => model.name === modelId)))
+      modelId = modelList[0]?.name || null;
     modelMessage = stack.enabled
       ? (modelList.length ? "Доступны локальные модели GGUF." : "Совместимых локальных моделей не найдено.")
-      : "Ollama выключена. Запустите аналитику с --ollama, чтобы выбрать модель.";
+      : "Подключение отключено. Запустите GHOST без --no-ollama.";
   } catch (error) { modelMessage = error.message; }
   render();
 }
 async function refreshSaved() {
   try { saved = (await request("snapshots")).snapshots; }
   catch (error) { importMessage = error.message; }
-  if (section === "data") render();
+  if (section === "data" || section === "chat") render();
 }
 function snapshotPicker() {
   const select = el("select");
@@ -471,7 +482,7 @@ function renderData() {
       render();
     }, "primary"));
   const settings = panel("Локальная модель");
-  settings.append(el("p", "Выберите установленную модель. Сетевые имена, IP, MAC и необработанные отчёты в контекст не попадают.", "muted"),
+  settings.append(el("p", "GHOST подключается к установленному Ollama на 127.0.0.1:11434. Режим передачи сетевых данных выбирается в чате.", "muted"),
     modelPicker(), button("Найти модели", updateModels), el("p", modelMessage, "muted"));
   forms.append(files, settings);
   out.append(forms);
@@ -507,117 +518,262 @@ function renderData() {
   out.append(history);
 }
 let questionDraft = "";
-async function ask() {
-  if (waiting || !questionDraft.trim()) return;
-  const question = questionDraft.trim();
-  questionDraft = "";
-  thread.push({type: "user", question});
+let live = null;
+const QUESTIONS = [
+  "Объясни устройство этой сети.",
+  "Какие устройства обнаружены?",
+  "Что можно сказать об этом устройстве?",
+  "Что необычного в текущей конфигурации?",
+  "Как работают найденные сетевые службы?",
+  "Почему часть инфраструктуры недоступна для анализа?"
+];
+const BLOCK_LABEL = {fact: "Данные снимка", analysis: "Интерпретация", hypothesis: "Гипотеза",
+  explanation: "Техническое пояснение", gap: "Чего не хватает"};
+
+function inlineMarkdown(parent, text) {
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
+  let from = 0;
+  for (const match of text.matchAll(pattern)) {
+    parent.append(document.createTextNode(text.slice(from, match.index)));
+    const token = match[0];
+    if (token.startsWith("`")) parent.append(el("code", token.slice(1, -1)));
+    else if (token.startsWith("**")) parent.append(el("strong", token.slice(2, -2)));
+    else parent.append(el("em", token.slice(1, -1)));
+    from = match.index + token.length;
+  }
+  parent.append(document.createTextNode(text.slice(from)));
+}
+
+function markdown(text) {
+  const content = el("div", "", "answer-markdown");
+  let list = null, code = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("```")) {
+      if (code) code = null;
+      else {
+        const pre = el("pre");
+        code = el("code"); pre.append(code); content.append(pre);
+      }
+      list = null;
+      continue;
+    }
+    if (code) { code.append(document.createTextNode(line + "\n")); continue; }
+    const bullet = line.match(/^\s*(?:([-*+])|(\d+)\.)\s+(.+)$/);
+    if (bullet) {
+      const tag = bullet[2] ? "ol" : "ul";
+      if (list?.localName !== tag) { list = el(tag); content.append(list); }
+      const item = el("li"); inlineMarkdown(item, bullet[3]); list.append(item);
+      continue;
+    }
+    list = null;
+    if (!line.trim()) continue;
+    const heading = line.match(/^#{1,6}\s+(.+)$/), quote = line.match(/^>\s*(.+)$/);
+    const block = el(heading ? "h3" : quote ? "blockquote" : "p");
+    inlineMarkdown(block, heading?.[1] || quote?.[1] || line);
+    content.append(block);
+  }
+  return content;
+}
+
+function renderAnswers(log) {
+  const previous = log.scrollHeight;
+  const top = scroll.scrollTop;
+  const nearEnd = scroll.scrollHeight - scroll.clientHeight - top < 210;
+  log.replaceChildren();
+  if (!thread.length && !live) {
+    const suggestions = el("div", "", "question-suggestions");
+    for (const question of QUESTIONS) suggestions.append(button(question, () => {
+      const box = document.querySelector("#question");
+      questionDraft = question;
+      box.value = question;
+      box.focus();
+    }));
+    log.append(suggestions);
+  }
+  for (const item of [...thread, ...(live ? [live] : [])]) {
+    if (item.type === "user") {
+      const card = panel("", "user-question"); card.append(el("p", item.question)); log.append(card);
+      continue;
+    }
+    const pending = item === live;
+    const card = panel(item.model ? "Ответ локальной модели" : pending ? "Аналитик" : "Сводка GHOST", "analyst-reply");
+    for (const entry of item.answer?.items || []) {
+      const piece = el("section", "", "answer-block answer-" + entry.kind);
+      piece.append(el("small", BLOCK_LABEL[entry.kind] || "Ответ", "answer-label"));
+      if (entry.text) piece.append(markdown(entry.text));
+      for (const fact of entry.facts || []) {
+        const row = el("div", "", "answer-fact");
+        row.append(el("p", fact.text));
+        if (fact.evidence.length) row.append(proofButton(fact.evidence, item.evidence));
+        piece.append(row);
+      }
+      if (entry.evidence.length) piece.append(proofButton(entry.evidence, item.evidence));
+      card.append(piece);
+    }
+    if (pending) card.append(el("p", item.answer?.items?.length ? "Модель продолжает ответ…" : "Жду первый проверенный блок…", "muted chat-progress"));
+    if (item.state === "cancelled") card.append(el("p", "Генерация остановлена.", "notice"));
+    if (item.error) card.append(el("p", item.error, "notice"));
+    for (const message of item.answer?.warnings || []) card.append(el("p", message, "notice"));
+    log.append(card);
+  }
+  if (log.isConnected && log.scrollHeight !== previous) scroll.scrollTop = nearEnd ? scroll.scrollHeight : top;
+}
+
+async function ask(retry = false) {
+  if (waiting) return;
+  const last = retry ? thread.findLast(item => item.type === "user") : null;
+  const question = last?.question || questionDraft.trim();
+  if (!question) return;
+  if (last) thread = thread.slice(0, thread.lastIndexOf(last) + 1);
+  else {
+    questionDraft = "";
+    thread.push({type: "user", question});
+    if (thread.length > 32) thread = thread.slice(-31);
+  }
+  const history = thread.filter(item => item.type === "agent" && item.id && item.answer?.status === "answer")
+    .slice(-5).map(item => item.id);
   waiting = true;
+  live = {type: "agent", model: modelId};
   render();
+  scroll.scrollTop = scroll.scrollHeight;
   try {
-    const data = await request("ask", {question, model: modelId, prior: priorId});
+    const data = await request("ask", {question, model: modelId || "", prior: priorId, history,
+      settings: {context: contextTokens, length: responseTokens, privacy, device: contextDevice}});
     taskId = data.id;
     if (section === "chat") render();
-    pollAnswer(taskId);
+    pollAnswer(taskId, 0);
   } catch (error) {
-    waiting = false;
+    waiting = false; live = null;
     thread.push({type: "agent", error: error.message});
-    render();
+    if (section === "chat") render();
   }
 }
-async function pollAnswer(id) {
+
+async function pollAnswer(id, displayed) {
   try {
     const data = await request("answer/" + id);
     if (id !== taskId) return;
     if (data.state === "running" || data.state === "cancelling") {
-      setTimeout(() => pollAnswer(id), 550);
+      const count = data.answer?.items?.length || 0;
+      if (count !== displayed) {
+        live = {type: "agent", ...data};
+        const log = document.querySelector(".analyst-thread");
+        if (log) renderAnswers(log);
+      }
+      setTimeout(() => pollAnswer(id, count), 325);
       return;
     }
-    waiting = false; taskId = "";
     thread.push({type: "agent", ...data});
   } catch (error) {
-    waiting = false; taskId = "";
     thread.push({type: "agent", error: error.message});
   }
+  waiting = false; taskId = ""; live = null;
   if (section === "chat") {
+    const nearEnd = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop < 210;
     render();
-    document.querySelector(".analyst-thread")?.lastElementChild?.scrollIntoView({block: "nearest"});
+    if (nearEnd) scroll.scrollTop = scroll.scrollHeight;
   }
 }
+
+function optionPicker(name, values, active, save) {
+  const select = el("select");
+  select.setAttribute("aria-label", name);
+  for (const [value, caption] of values) select.add(new Option(caption, value));
+  select.value = active;
+  select.addEventListener("change", () => save(select.value));
+  return select;
+}
+
+function labelled(name, control) {
+  const label = el("label", "", "chat-control");
+  label.append(el("span", name), control);
+  return label;
+}
+
 function renderChat() {
-  out.append(headline("Аналитик GHOST", "Задайте вопрос о текущей выборке. Ответы по модели показываются только после проверки ссылок на доказательства."));
-  if (!report) { out.append(button("Сначала проанализировать сеть", () => go("report"), "primary")); return; }
-  const controls = panel("Контекст вопроса");
-  const choices = el("div", "", "actions");
-  const prior = snapshotPicker(); prior.value = priorId;
+  out.append(headline("Аналитик GHOST", "Разберите свою сеть или задайте общий вопрос о сетевых технологиях."));
+  const controls = panel("", "chat-context");
+  const primary = el("div", "", "chat-settings");
+  const devices = [["", "Вся выборка"], ...(report?.devices || []).map(device =>
+    [device.id, [device.label, ...device.addresses.slice(0, 1).filter(ip => ip !== device.label)].join(" · ")])];
+  if (!devices.some(([id]) => id === contextDevice)) contextDevice = "";
+  primary.append(labelled("Модель", modelPicker()),
+    labelled("Устройство", optionPicker("Устройство", devices, contextDevice, value => { contextDevice = value; })),
+    button("Найти модели", updateModels));
+  controls.append(primary);
+  if (!report) controls.append(button("Собрать снимок сети", () => go("report"), "quiet"));
+  if (modelMessage) controls.append(el("small", modelMessage, "muted"));
+  const extra = disclosure("Контекст, приватность и длина");
+  const options = el("div", "", "chat-settings");
+  const prior = snapshotPicker(); prior.value = priorId; prior.disabled = !report;
   prior.addEventListener("change", () => { priorId = prior.value; });
-  choices.append(modelPicker(), prior, button("Найти модели", updateModels));
-  controls.append(choices, el("small", modelMessage || "При необходимости выберите сохранённый снимок для сравнения."));
-  const log = el("section", "", "analyst-thread");
-  if (!thread.length) {
-    const hints = panel("Примеры вопросов");
-    const examples = el("div", "", "actions");
-    for (const question of ["Как устроена эта сеть?", "Что выполняет роль шлюза?", "Почему часть устройств неизвестна?"])
-      examples.append(button(question, () => { questionDraft = question; render(); document.querySelector("#question").focus(); }));
-    hints.append(examples);
-    log.append(hints);
-  }
-  for (const item of thread) {
-    if (item.type === "user") {
-      const question = panel("", "user-question"); question.append(el("p", item.question)); log.append(question);
-      continue;
-    }
-    const card = panel(item.model ? "Ответ локальной модели" : "Детерминированный анализ");
-    if (item.state === "cancelled") card.append(el("p", "Генерация остановлена."));
-    if (item.error) card.append(el("p", item.error, "notice"));
-    if (item.answer?.status === "insufficient") card.append(el("p", "Модель не нашла достаточных доказательств в доступном контексте."));
-    for (const entry of item.answer?.items || []) {
-      const piece = el("div", "", "intel-proof");
-      if (entry.kind !== "evidence") piece.append(el("small", entry.kind === "hypothesis" ? "Гипотеза · см. основания" : "Как уточнить"));
-      piece.append(el("p", entry.text));
-      if (entry.evidence.length) piece.append(proofButton(entry.evidence, item.evidence));
-      card.append(piece);
-    }
-    log.append(card);
-  }
+  options.append(labelled("Снимок для сравнения", prior),
+    labelled("Контекст", optionPicker("Размер контекста", [4096, 8192, 16384, 32768].map(n => [n, n + " токенов"]),
+      contextTokens, value => {
+        contextTokens = Number(value);
+        if (responseTokens > contextTokens / 3) responseTokens = 1024;
+        localStorage.setItem("ghost-intel-context", String(contextTokens));
+        localStorage.setItem("ghost-intel-length", String(responseTokens));
+        render();
+        document.querySelector(".chat-context details").open = true;
+        document.querySelector('[aria-label="Размер контекста"]').focus();
+      })),
+    labelled("Длина ответа", optionPicker("Длина ответа", [512, 1024, 2048, 4096].filter(n => n <= contextTokens / 3)
+      .map(n => [n, "До " + n + " токенов"]), responseTokens, value => {
+        responseTokens = Number(value);
+        localStorage.setItem("ghost-intel-length", value);
+      })),
+    labelled("Данные для модели", optionPicker("Приватность", [["masked", "Обезличенные сведения"],
+      ["own", "Моя сеть · локальные IP"]], privacy, value => { privacy = value; })));
+  extra.append(options, el("small", "В обезличенном режиме модель видит псевдонимы. Для своей сети можно передать адреса, прочитанные локально. Импортированные имена и необработанные отчёты исключены."));
+  controls.append(extra);
+  const log = el("div", "", "analyst-thread");
+  renderAnswers(log);
   const form = el("form", "", "surface analyst-compose");
   const question = el("textarea");
   question.id = "question"; question.required = true; question.maxLength = 600;
-  question.placeholder = "Например, есть ли признаки серверной инфраструктуры?";
+  question.placeholder = "Задайте вопрос или продолжите разговор…";
   question.setAttribute("aria-label", "Вопрос о сети");
   question.value = questionDraft;
   question.addEventListener("input", () => { questionDraft = question.value; });
-  const submit = el("button", waiting ? "Анализирую…" : "Спросить", "primary");
+  question.addEventListener("keydown", event => {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) { event.preventDefault(); form.requestSubmit(); }
+  });
+  const actions = el("div", "", "compose-actions");
+  const submit = el("button", waiting ? "Генерация…" : "Спросить", "primary");
   submit.disabled = waiting;
-  form.append(question, submit);
-  form.addEventListener("submit", event => { event.preventDefault(); ask(); });
-  if (waiting && taskId) form.append(button("Отменить", async () => {
+  actions.append(submit);
+  if (waiting && taskId) actions.append(button("Отменить", async () => {
     try { await request("cancel", {id: taskId}); }
-    catch (error) { thread.push({type: "agent", error: error.message}); render(); }
+    catch (error) { form.append(el("p", error.message, "notice")); }
   }));
+  if (!waiting && thread.length) {
+    actions.append(button("Повторить ответ", () => ask(true)),
+      button("Новый диалог", () => { thread = []; questionDraft = ""; render(); }));
+  }
+  form.append(question, actions);
+  form.addEventListener("submit", event => { event.preventDefault(); ask(); });
   out.append(controls, log, form);
 }
 function render() {
+  const top = scroll.scrollTop;
   out.replaceChildren();
   for (const tab of document.querySelectorAll("nav button")) {
     if (tab.dataset.tab === section) tab.setAttribute("aria-current", "page");
     else tab.removeAttribute("aria-current");
   }
   ({report: renderReport, map: renderMap, data: renderData, chat: renderChat})[section]();
+  scroll.scrollTop = top;
 }
 for (const tab of document.querySelectorAll("nav button")) {
   const icons = {report: "self", map: "switch", chat: "server", data: "other"};
   tab.prepend(icon(icons[tab.dataset.tab]));
-  tab.addEventListener("click", () => {
-    go(tab.dataset.tab);
-    if (section === "chat") refreshSaved().then(() => { if (section === "chat") render(); });
-  });
+  tab.addEventListener("click", () => go(tab.dataset.tab));
 }
 document.querySelector(".brand").addEventListener("click", () => go("report"));
 document.querySelector("#close-evidence").addEventListener("click", () => document.querySelector("#evidence-dialog").close());
 render();
 request("state").then(result => {
   report = result.report; imported = result.imported;
-  if (result.ollama_problem) modelMessage = result.ollama_problem;
   render();
 }).catch(error => { stateMessage = error.message; render(); });

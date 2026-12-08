@@ -11,10 +11,9 @@ import re
 import secrets
 import stat
 import threading
-import time
 from urllib.parse import urlsplit
 
-from analyst_model import Cancellation, LocalOllama, make_context
+from analyst_model import DEFAULT_CONTEXT, DEFAULT_LENGTH, Cancellation, LocalOllama, make_context, settings
 from ghost import collect
 from infrastructure import MAX_IMPORT, analyze, clean, compare, import_report
 
@@ -99,15 +98,16 @@ class SnapshotStore:
 
 
 class State:
-    def __init__(self, directory, imports=(), ollama=None, collector=collect, ollama_problem=''):
+    def __init__(self, directory, imports=(), ollama=None, collector=collect):
         self.store = SnapshotStore(directory)
         self.imported = {row['id']: row for row in imports}
         self.report, self.snapshot = None, None
-        self.ollama, self.ollama_problem = ollama, ollama_problem
+        self.ollama = ollama
         self.collect = collector
         self.analysis_lock = threading.Lock()
         self.lock = threading.RLock()
         self.generation = None
+        self.recent = {}
 
     def run_analysis(self):
         if not self.analysis_lock.acquire(blocking=False):
@@ -139,55 +139,79 @@ class State:
     def status(self):
         with self.lock:
             return {'report': self.report, 'imported': len(self.imported), 'analyzing': self.analysis_lock.locked(),
-                    'ollama': self.ollama is not None, 'ollama_problem': self.ollama_problem}
+                    'ollama': self.ollama is not None}
 
-    def start_answer(self, question, model, prior):
+    def start_answer(self, question, model, prior, preferences=None, previous_turns=None):
         if not isinstance(question, str) or not 1 <= len(question.strip()) <= 600:
             raise ValueError('Введите вопрос до 600 символов.')
         if not isinstance(model, str) or len(model) > 100:
             raise ValueError('Некорректная модель.')
+        preferences = preferences if preferences is not None else {}
+        if not isinstance(preferences, dict):
+            raise ValueError('Настройки генерации должны быть объектом.')
+        options = settings(preferences.get('context', DEFAULT_CONTEXT), preferences.get('length', DEFAULT_LENGTH),
+                           preferences.get('privacy', 'masked'), preferences.get('device', ''))
+        previous_turns = previous_turns if previous_turns is not None else []
+        if not isinstance(previous_turns, list) or len(previous_turns) > 5 or any(
+                not isinstance(token, str) or not re.fullmatch(r'[a-f0-9]{20}', token) for token in previous_turns):
+            raise ValueError('Неверные ссылки на ходы диалога.')
         with self.lock:
-            if self.report is None:
-                raise ValueError('Сначала проанализируйте сеть.')
             if self.generation and self.generation['state'] in ('running', 'cancelling'):
                 raise ValueError('Дождитесь завершения предыдущего вопроса или отмените его.')
             previous = self.store.read(prior)['report'] if prior else None
             report = self.report
+            if options['device'] and not any(node['id'] == options['device'] for node in (report or {}).get('devices', [])):
+                raise ValueError('Выбранного узла больше нет в текущей выборке.')
+            history = [self.recent[token] for token in previous_turns if token in self.recent]
             signal = Cancellation()
-            task = {'id': secrets.token_hex(10), 'state': 'running', 'signal': signal, 'started': time.monotonic()}
+            task = {'id': secrets.token_hex(10), 'state': 'running', 'signal': signal,
+                    'model': model, 'answer': {'items': []}, 'evidence': {}}
             self.generation = task
-            threading.Thread(target=self.complete, args=(task, model, report, question, previous), daemon=True).start()
+            threading.Thread(target=self.complete, args=(task, model, report, question, previous, options, history),
+                             daemon=True).start()
             return task['id']
 
-    def complete(self, task, model, report, question, previous):
+    def complete(self, task, model, report, question, previous, options, history):
         signal = task['signal']
         error = ''
         response = None
+        evidence = (report or {}).get('evidence', {}) | (previous or {}).get('evidence', {})
+
+        def proofs(items):
+            refs = {ref for item in items for row in [item, *item.get('facts', [])] for ref in row['evidence']}
+            return {ref: evidence[ref] for ref in refs if ref in evidence}
+
+        def progress(items):
+            with self.lock:
+                if task['state'] == 'running':
+                    task.update(answer={'items': items}, evidence=proofs(items))
+
         try:
             if not self.ollama or not model:
-                error = 'Локальная модель не выбрана. Открыты детерминированные выводы.'
+                error = 'Выберите локальную модель, чтобы получить объяснение на свой вопрос.'
             else:
-                response = self.ollama.answer(model, report, question, previous, signal)
-        except (OSError, ValueError, TypeError, HTTPException):
-            error = 'Ответ модели недоступен или не прошёл проверку.'
-            if signal.event.is_set() and task['state'] != 'cancelling':
-                error = 'Истёк тайм-аут локальной модели.'
-        evidence = report['evidence'] | (previous['evidence'] if previous else {})
-        if response is None and task['state'] != 'cancelling':
-            _, available = make_context(report, question, previous)
-            response = {'status': 'fallback', 'items': [
-                {'text': value['text'], 'evidence': value['refs'],
-                 'kind': 'hypothesis' if value['certainty'] in ('declared', 'inferred') else 'evidence'}
-                for value in list(available.values())[:4]
-            ]}
+                response = self.ollama.answer(model, report, question, previous, signal, options, history, progress)
+        except (OSError, ValueError, TypeError, HTTPException) as exc:
+            error = clean(str(exc), 260) or 'Ответ Ollama прервался.'
+        if response is None and task['state'] != 'cancelling' and not task['answer']['items']:
+            _, available = make_context(report, question, previous, options)
+            facts = [{'text': row['text'], 'evidence': row['evidence']} for row in list(available.values())[:3]]
+            response = {'status': 'fallback', 'items': [{'kind': 'fact', 'text': '', 'facts': facts, 'evidence': []}]
+                        if facts else [{'kind': 'gap', 'text': 'Сетевого снимка пока нет. Для вопроса об этой сети откройте анализ.',
+                                        'evidence': []}]}
         with self.lock:
             if task['state'] == 'cancelling':
-                task.update(state='cancelled', error='', evidence={}, answer=None)
+                task.update(state='cancelled', error='')
                 return
-            refs = {ref for item in response['items'] for ref in item['evidence']}
+            response = response or task['answer']
             task.update(state='done', error=error, answer=response,
-                        evidence={ref: evidence[ref] for ref in refs if ref in evidence},
-                        model=model if response['status'] != 'fallback' else '')
+                        evidence=proofs(response['items']), model=model if response.get('status') != 'fallback' else '')
+            if response.get('status') == 'answer':
+                # Only general text is remembered verbatim. Network facts are retrieved from the selected snapshot again.
+                general = ' '.join(item['text'] for item in response['items'] if item['kind'] == 'explanation')
+                self.recent[task['id']] = {'question': question, 'answer': general[:550]}
+                while len(self.recent) > 16:
+                    self.recent.pop(next(iter(self.recent)))
 
     def task(self, token, cancel=False):
         with self.lock:
@@ -197,7 +221,7 @@ class State:
             if cancel and task['state'] == 'running':
                 task['state'] = 'cancelling'
                 task['signal'].cancel()
-            return {key: value for key, value in task.items() if key not in ('signal', 'started')}
+            return {key: value for key, value in task.items() if key != 'signal'}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -302,7 +326,8 @@ class Handler(BaseHTTPRequestHandler):
                 names = {node['id']: node['label'] for node in old['report']['devices'] + self.state.report['devices']}
                 result['names'] = {key: names[key] for key in result['only_current'] + result['only_previous'] + result['changed']}
             elif path == '/api/ask':
-                result = {'id': self.state.start_answer(body.get('question'), body.get('model', ''), body.get('prior'))}
+                result = {'id': self.state.start_answer(body.get('question'), body.get('model', ''), body.get('prior'),
+                                                        body.get('settings'), body.get('history'))}
             elif path == '/api/cancel':
                 result = self.state.task(body.get('id'), cancel=True)
                 if result is None:
@@ -329,13 +354,11 @@ def main():
     parser.add_argument('--report', action='append', type=Path, default=[])
     parser.add_argument('--state-dir', type=Path, default=Path(os.environ.get(
         'XDG_STATE_HOME', Path.home() / '.local/state')) / 'ghost-intelligence')
-    parser.add_argument('--ollama', action='store_true', help='start a separate local-only Ollama process')
-    parser.add_argument('--ollama-models', type=Path)
+    parser.add_argument('--ollama', dest='ollama', action=argparse.BooleanOptionalAction, default=True,
+                        help='use the existing local Ollama API on 127.0.0.1:11434 (default)')
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error('Invalid port')
-    if args.ollama_models and not args.ollama:
-        parser.error('--ollama-models requires --ollama')
     reports = {}
     try:
         for path in args.report:
@@ -344,14 +367,7 @@ def main():
                 raise ValueError('Суммарный предел в 3000 административных записей.')
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    ollama, problem = None, ''
-    if args.ollama:
-        try:
-            ollama = LocalOllama.start(args.ollama_models)
-        except OSError as error:
-            problem = clean(str(error), 150)
-            print(problem, flush=True)
-    state = State(args.state_dir, reports.values(), ollama, ollama_problem=problem)
+    state = State(args.state_dir, reports.values(), LocalOllama() if args.ollama else None)
     try:
         with Server(args.port, state) as server:
             print(f'GHOST Intelligence http://127.0.0.1:{server.server_port}/', flush=True)
@@ -361,8 +377,6 @@ def main():
     finally:
         if state.generation:
             state.generation['signal'].cancel()
-        if ollama:
-            ollama.close()
     return 0
 
 

@@ -37,11 +37,29 @@
 #evidence-dialog::backdrop { background: rgba(0,0,0,.68); }
 .dialog-body { margin-bottom: 12px; }
 .dialog-body .evidence-row small { display: block; }
-.analyst-thread { display: grid; gap: 10px; }
+.analyst-thread { display: grid; gap: 14px; }
 .user-question { justify-self: end; background: var(--soft); max-width: min(90%, 65ch); }
-.analyst-compose { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
-.analyst-compose textarea { flex: 1 1 220px; min-height: 55px; }
+.analyst-compose { position: sticky; bottom: 0; display: grid; gap: 8px; z-index: 1;
+  border: 1px solid var(--line); background: var(--bg); }
+.analyst-compose textarea { width: 100%; min-height: 54px; max-height: 28dvh; }
 .analyst-compose > * + * { margin-top: 0; }
+.compose-actions, .chat-settings { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
+.chat-control { display: grid; gap: 4px; min-width: 0; }
+.chat-control span { font-size: .79rem; color: var(--muted); }
+.chat-control select { min-width: 0; max-width: min(100%, 400px); }
+.chat-context > small, .chat-context details > small { display: block; }
+.question-suggestions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+.question-suggestions button { text-align: left; min-height: 58px; }
+.analyst-reply { max-width: 83ch; width: 100%; }
+.answer-block { border-top: 1px solid var(--line); padding-block: 12px 4px; min-width: 0; }
+.answer-label { display: block; color: var(--accent); margin-bottom: 5px; }
+.answer-hypothesis .answer-label, .answer-gap .answer-label { color: var(--warn); }
+.answer-markdown { overflow-wrap: anywhere; display: grid; gap: .55em; }
+.answer-markdown ul, .answer-markdown ol { padding-inline-start: 1.4em; }
+.answer-markdown blockquote { border-inline-start: 2px solid var(--accent); padding-inline-start: 12px; color: var(--muted); }
+.answer-markdown pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px; background: var(--bg); border-radius: 8px; }
+.answer-fact { white-space: pre-line; overflow-wrap: anywhere; }
+.answer-fact + .answer-fact { margin-top: 10px; }
 .upload-picker { position: relative; display: inline-flex; min-height: 44px; align-items: center;
   padding-inline: 14px; border-radius: 13px; background: var(--soft); cursor: pointer; max-width: 100%; }
 .upload-picker input { position: absolute; width: 1px; min-width: 0; height: 1px; padding: 0; opacity: 0; }
@@ -52,4 +70,9 @@
   .intel-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .intel-legend { gap: 5px; }
   .intel-shell .header-state { font-size: .73rem; }
+  .analyst-compose { padding: 12px; }
+  .compose-actions { gap: 5px; }
+  .compose-actions button { padding-inline: 8px; font-size: .82rem; }
+  .chat-control, .chat-control select { width: 100%; }
+  .question-suggestions button { min-height: 54px; }
 }
