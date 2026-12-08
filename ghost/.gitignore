@@ -1,0 +1,9 @@
+.pio/
+.piohome/
+__pycache__/
+*.py[cod]
+*.jsonl
+*.snapshot
+.pio-core/
+firmware/data/Reaver-Regular.otf
+firmware/data/ap.key*

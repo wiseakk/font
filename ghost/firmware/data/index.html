@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GHOST</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>GHOST</h1>
+    <p id="status" role="status">Подключение к ESP…</p>
+  </header>
+  <nav aria-label="Разделы">
+    <button data-tab="Overview" aria-current="page">Overview</button>
+    <button data-tab="Discovery">Discovery</button>
+    <button data-tab="Topology">Topology</button>
+    <button data-tab="Inspector">Inspector</button>
+    <button data-tab="Events">Events</button>
+    <button data-tab="Messenger">Messenger<span id="badge" hidden></span></button>
+    <button data-tab="Cyber Range">Cyber Range</button>
+    <button data-tab="Settings">Settings</button>
+  </nav>
+  <main>
+    <section id="network" aria-label="Сведения о сети"></section>
+    <section id="messenger" aria-label="Чат" hidden>
+      <h2>Messenger</h2>
+      <form id="profile">
+        <label for="nick">Никнейм</label>
+        <input id="nick" required maxlength="32" autocomplete="off">
+        <button id="profile-action">Войти</button>
+      </form>
+      <p id="chat-error" role="status"></p>
+      <section id="conversation" hidden>
+        <p id="people"></p>
+        <ol id="messages" aria-label="История сообщений"></ol>
+        <form id="send">
+          <label for="recipient">Кому</label>
+          <select id="recipient"><option value="0">Общий чат</option></select>
+          <label for="message">Сообщение</label>
+          <input id="message" maxlength="240" required autocomplete="off">
+          <button>Отправить</button>
+        </form>
+      </section>
+      <p class="muted">Личные сообщения доступны отправителю и получателю по сессии. Соединение с ESP использует HTTP.</p>
+    </section>
+  </main>
+</body>
+</html>
