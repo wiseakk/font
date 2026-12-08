@@ -11,11 +11,13 @@ import re
 import secrets
 import stat
 import threading
+import time
 from urllib.parse import urlsplit
 
 from analyst_model import DEFAULT_CONTEXT, DEFAULT_LENGTH, Cancellation, LocalOllama, make_context, settings
-from ghost import collect
-from infrastructure import MAX_IMPORT, analyze, clean, compare, import_report
+from import_wizard import preview as preview_report
+from infrastructure import MAX_IMPORT, analyze, clean, compare, import_report, observation
+from local_sources import collect_deep
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = {
@@ -98,7 +100,7 @@ class SnapshotStore:
 
 
 class State:
-    def __init__(self, directory, imports=(), ollama=None, collector=collect):
+    def __init__(self, directory, imports=(), ollama=None, collector=collect_deep):
         self.store = SnapshotStore(directory)
         self.imported = {row['id']: row for row in imports}
         self.report, self.snapshot = None, None
@@ -108,6 +110,30 @@ class State:
         self.lock = threading.RLock()
         self.generation = None
         self.recent = {}
+        self.pending_import = None
+        self.ollama_observation = None
+
+    def build_report(self, snapshot, imported):
+        observations = snapshot.get('deep_observations')
+        item = self.ollama_observation
+        if observations is not None and item and time.monotonic() - item[0] <= 300:
+            snapshot = {**snapshot, 'deep_observations': [*observations, item[1]]}
+        return analyze(snapshot, list(imported.values()))
+
+    def available_models(self):
+        if not self.ollama:
+            return {'models': [], 'enabled': False}
+        models = self.ollama.models()
+        with self.lock:
+            if self.ollama.port == 11434:
+                now = datetime.now(timezone.utc).isoformat(timespec='seconds')
+                local = observation('application_api', 'Локальный Ollama /api/tags', now, 'self',
+                                    {'category': 'local_ai', 'application': 'Ollama · запуск локальных моделей',
+                                     'detail': 'API ответил на 127.0.0.1:11434 при поиске установленных моделей.'})
+                self.ollama_observation = time.monotonic(), local
+                if self.snapshot is not None and 'deep_observations' in self.snapshot:
+                    self.report = self.build_report(self.snapshot, self.imported)
+            return {'models': models, 'enabled': True, 'report': self.report}
 
     def run_analysis(self):
         if not self.analysis_lock.acquire(blocking=False):
@@ -115,7 +141,7 @@ class State:
         try:
             snapshot = self.collect()
             with self.lock:
-                report = analyze(snapshot, list(self.imported.values()))
+                report = self.build_report(snapshot, self.imported)
                 self.snapshot, self.report = snapshot, report
             return report
         finally:
@@ -124,13 +150,33 @@ class State:
     def add_import(self, name, data):
         if not isinstance(name, str) or not isinstance(data, str):
             raise ValueError('Передайте имя и текст отчёта.')
-        rows = import_report(name, data.encode())
+        return self.add_records(import_report(name, data.encode()))
+
+    def import_preview(self, name, data, options):
+        with self.lock:
+            existing = self.imported.copy()
+        result, rows = preview_report(name, data, options, existing)
+        with self.lock:
+            token = secrets.token_hex(12)
+            self.pending_import = (token, rows, time.monotonic() + 900)
+        return {'token': token, **result}
+
+    def commit_import(self, token):
+        with self.lock:
+            pending = self.pending_import
+            if not pending or pending[0] != token or pending[2] <= time.monotonic():
+                raise ValueError('Предпросмотр устарел. Проверьте таблицу ещё раз.')
+            result = self.add_records(pending[1])
+            self.pending_import = None
+            return result
+
+    def add_records(self, rows):
         with self.lock:
             incoming = {row['id']: row for row in rows}
             if len(self.imported.keys() | incoming.keys()) > MAX_ADMIN_ROWS:
                 raise ValueError('Суммарный предел в 3000 административных записей.')
             if self.snapshot is not None:
-                report = analyze(self.snapshot, list((self.imported | incoming).values()))
+                report = self.build_report(self.snapshot, self.imported | incoming)
                 self.report = report
             before = len(self.imported)
             self.imported.update(incoming)
@@ -282,9 +328,7 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/snapshots':
                 self.response(200, {'snapshots': self.state.store.listing()})
             elif path == '/api/models':
-                instance = self.state.ollama
-                models = instance.models() if instance else []
-                self.response(200, {'models': models, 'enabled': bool(instance)})
+                self.response(200, self.state.available_models())
             elif path.startswith('/api/answer/'):
                 task = self.state.task(path.rsplit('/', 1)[1])
                 self.response(200 if task else 404, task or {'error': 'Вопрос не найден.'})
@@ -313,6 +357,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.state.run_analysis()
             elif path == '/api/import':
                 result = self.state.add_import(body.get('name'), body.get('content'))
+            elif path == '/api/import/preview':
+                result = self.state.import_preview(body.get('name'), body.get('content'), body.get('options', {}))
+            elif path == '/api/import/commit':
+                result = self.state.commit_import(body.get('token'))
             elif path == '/api/save':
                 with self.state.lock:
                     if not self.state.report:

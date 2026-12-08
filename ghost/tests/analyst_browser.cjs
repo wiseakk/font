@@ -54,7 +54,14 @@ async function main() {
       await page.getByRole("button", {name: "Анализировать сеть", exact: true}).click();
       await page.getByText("Отчёт обновлён.", {exact: true}).waitFor();
       await page.getByText("Что требует сверки", {exact: true}).waitFor();
+      await page.getByRole("heading", {name: "Охват исследования", exact: true}).waitFor();
+      await page.getByRole("heading", {name: "Аналитическое заключение", exact: true}).waitFor();
       await shot("report");
+      const local = page.locator("#service-attribution");
+      await local.getByText("ollama · 2 привязки", {exact: true}).click();
+      assert.equal(await local.locator("details[open]").getByText("Только на самом компьютере", {exact: true}).count(), 2);
+      await local.getByText("ollama · 2 привязки", {exact: true}).evaluate(node => node.scrollIntoView({block: "start"}));
+      await shot("local-services");
       await nav("Карта");
       await page.getByRole("group", {name: "Карта инфраструктуры"}).waitFor();
       assert.ok(await page.locator("line.computed_subnet").count());
@@ -78,9 +85,16 @@ async function main() {
       await page.locator("#workspace").evaluate(main => { main.scrollTop = 0; });
       await shot("data");
       await page.getByLabel("Отчёт CSV или JSON").setInputFiles({
-        name: "new.csv", mimeType: "text/csv",
-        buffer: Buffer.from("kind,scope,observed_at,ip,role\ninventory,if:test0,2026-01-01T10:00:00Z,192.0.2.90,server\n")
+        name: `inventory-${width}.csv`, mimeType: "text/csv",
+        buffer: Buffer.from("Type of equipment;IP Address;Host Name;observed_at\nServer;192.0.2.90;File server;2026-01-01T10:00:00Z\nServer;192.0.2.90;File server;2026-01-01T10:00:00Z\n")
       });
+      await page.getByRole("button", {name: "Предпросмотр", exact: true}).click();
+      await page.getByText(/Готовы: 1 · дубликаты: 1/).waitFor();
+      await page.getByText("Сопоставление столбцов", {exact: true}).click();
+      assert.equal(await page.getByLabel("IP-адрес · колонка", {exact: true}).inputValue(), "IP Address");
+      await page.getByText("Сопоставление столбцов", {exact: true}).click();
+      await page.getByRole("heading", {name: "Предпросмотр отчёта", exact: true}).evaluate(node => node.scrollIntoView({block: "start"}));
+      await shot("import");
       await page.getByRole("button", {name: "Импортировать", exact: true}).click();
       await page.getByText(/Добавлено записей/).waitFor();
       await nav("Аналитик");
@@ -95,9 +109,8 @@ async function main() {
       await page.getByRole("button", {name: "Спросить", exact: true}).click();
       await page.locator(".answer-markdown strong").getByText("Маршрут", {exact: true}).waitFor();
       await page.getByText("Модель продолжает ответ…", {exact: true}).waitFor();
-      await page.getByRole("button", {name: "Показать доказательства", exact: true}).first().click();
-      await page.getByRole("dialog").waitFor();
-      await page.getByRole("button", {name: "Закрыть", exact: true}).click();
+      await page.getByText(/^Доказательства ответа ·/).first().click();
+      assert.equal(await page.locator(".analyst-reply details[open]").count(), 1);
       await page.getByRole("button", {name: "Повторить ответ", exact: true}).waitFor();
       await page.locator(".user-question").last().evaluate(card => card.scrollIntoView({block: "start"}));
       await shot("analyst");
@@ -115,11 +128,23 @@ async function main() {
       await page.getByLabel("Вопрос о сети").fill("Сколько учтено узлов?");
       await page.getByRole("button", {name: "Спросить", exact: true}).click();
       await page.getByText(/Учтено узлов в выборке:/).last().waitFor();
+      await page.getByLabel("Модель Ollama").selectOption("fixture:local");
+      await page.getByLabel("Вопрос о сети").fill("Что можно сказать об этом устройстве?");
+      await page.getByRole("button", {name: "Спросить", exact: true}).click();
+      await page.getByText(/Назначение узла можно уточнить/).waitFor();
+      await page.getByRole("button", {name: "Повторить ответ", exact: true}).waitFor();
+      await nav("Карта");
+      await page.getByLabel("Поиск по IP, MAC или имени").fill("Принтер");
+      await page.getByRole("button", {name: "Принтер A", exact: true}).click();
+      await page.getByText("Краткое объяснение аналитика", {exact: true}).click();
+      await page.getByText(/Назначение узла можно уточнить/).waitFor();
+      await page.locator(".selected-node").evaluate(node => node.scrollIntoView({block: "start"}));
+      await shot("device");
       await context.close();
     }
     assert.deepEqual(errors, []);
     assert.deepEqual(forbidden, []);
-    console.log("Chromium: анализ, карта, импорт, сравнение, Markdown, ссылки, поток, история, повтор и отмена в 360×740, 390×844 и 1920×1080.");
+    console.log("Chromium: охват, службы, мастер импорта, карта, объяснение узла, сравнение и чат в 360×740, 390×844 и 1920×1080.");
   } finally {
     if (browser) await browser.close();
     process.kill("SIGINT");

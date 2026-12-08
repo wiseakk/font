@@ -8,10 +8,11 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'linux'))
 from analyst import Server, State
 from analyst_model import LocalOllama
-from test_infrastructure import fixture_bundle, report
+from test_deep import fixture_network
+from test_infrastructure import report
 from test_model import Handler
 
-snapshot, reports = fixture_bundle()
+snapshot, reports = fixture_network()
 reports += report('inventory', 'Fixture review', [
     {'asset': 'ap-a', 'role': 'ap', 'name': 'Точка A'},
     {'asset': 'phone', 'ip': '192.0.2.72', 'role': 'mobile', 'name': 'Мобильный клиент'},

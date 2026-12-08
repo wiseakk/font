@@ -85,6 +85,7 @@ def node_fields(row, prefix=''):
     return {
         'ip': ip(get('ip', 80)), 'mac': mac(get('mac', 24)), 'asset': get('asset', 60),
         'name': get('name', 100),
+        'vendor': get('vendor', 100),
         'role': role if role in ROLES and role not in ('self', 'unknown') else '',
         'capabilities': sorted(capabilities),
         'service': get('service', 64).lower().split('.local', 1)[0],
@@ -111,12 +112,14 @@ def import_report(filename, content):
         raise ValueError('В отчёте больше 1500 строк.')
     kind_override = envelope.get('kind')
     records = {}
-    if not source_rows and kind_override == 'router':
+    if not source_rows and kind_override in ('router', 'dhcp', 'lldp', 'switch', 'inventory'):
         segment, at = scope(envelope.get('scope')), date(envelope.get('observed_at'))
         if not segment or not at:
-            raise ValueError('Для пустого отчёта маршрутизатора нужны scope и observed_at с часовым поясом.')
+            raise ValueError('Для пустого отчёта нужны scope и observed_at с часовым поясом.')
         source = 'Отчёт · ' + (clean(envelope.get('source'), 60) or label)
-        return [observation('router_empty', source, at, segment, {})]
+        kind = 'router_empty' if kind_override == 'router' else 'source_status'
+        return [observation(kind, source, at, segment, {'topic': kind_override, 'status': 'available',
+                                                       'detail': 'Источник предоставил пустой список.'})]
     for number, row in enumerate(source_rows, 1):
         if not isinstance(row, dict):
             raise ValueError(f'Строка {number} должна быть объектом.')
@@ -132,6 +135,12 @@ def import_report(filename, content):
         state = clean(row.get('state'), 16).lower()
         if kind in ('router', 'dhcp') and state in ('active', 'inactive', 'expired', 'offered', 'bound'):
             attrs['state'] = state
+        if kind == 'dhcp':
+            attrs['expires_at'] = date(row.get('expires_at'))
+            if row.get('lease_indefinite') is True:
+                attrs['lease_indefinite'] = True
+        if kind == 'router' and row.get('observed_association') is True:
+            attrs['observed_association'] = True
         relation = ''
         if kind in ('switch', 'lldp', 'inventory'):
             attrs['port'] = clean(row.get('port'), 40)
@@ -244,7 +253,7 @@ def roles_for(items):
 
 
 def analyze(snapshot, imported=()):
-    all_items = {e['id']: e for e in (*linux_observations(snapshot), *imported)}
+    all_items = {e['id']: e for e in (*linux_observations(snapshot), *snapshot.get('deep_observations', ()), *imported)}
     # Project both ends of a reported link into the same scope before resolving identity.
     subjects = list(all_items.values())
     peer_ids = {}
@@ -283,7 +292,7 @@ def analyze(snapshot, imported=()):
 
     local_key = ('self', 'self', 'linux')
     for e in subjects:
-        if e['kind'] in ('self', 'self_address', 'local_service'):
+        if e['kind'] in ('self', 'self_address', 'local_service', 'service_group', 'tunnel'):
             add(local_key, e)
             if e['kind'] == 'self_address' and e.get('ip'):
                 strong_by_ip[e['scope'], e['ip']].add(local_key)
@@ -332,7 +341,9 @@ def analyze(snapshot, imported=()):
                   'names': names, 'addresses': address_set, 'macs': hardware,
                   'roles': roles, 'evidence': sorted(e['id'] for e in items),
                   'counted': key[0] not in ('collision', 'ambiguous') and any(
-                      e['kind'] in ('self', 'dhcp', 'router', 'switch', 'lldp', 'inventory', 'peer', 'advertisement')
+                      e['kind'] in ('self', 'dhcp', 'router', 'switch', 'lldp', 'inventory', 'peer', 'advertisement',
+                                    'linux_fdb', 'linux_lldp')
+                      or (e['kind'] == 'gateway' and 'deep_observations' in snapshot)
                       or e.get('linked') for e in items)}
         # Multiple names can be aliases; contradictory declared roles need an explicit review.
         declared_roles = sorted({e['role'] for e in items if e.get('role')})
@@ -356,6 +367,9 @@ def analyze(snapshot, imported=()):
         key = by_evidence.get(e['id'])
         if e['kind'] == 'gateway' and key:
             link(own_id, sid('N-', key), 'configured_route', [e['id']])
+        if e['kind'] in ('linux_fdb', 'linux_lldp') and key:
+            link(own_id, sid('N-', key), 'learned_port' if e['kind'] == 'linux_fdb' else 'lldp',
+                 [e['id']], [e.get('port', ''), e.get('peer_port', '')])
         peer = by_evidence.get(peer_ids.get(e['id']))
         if key and peer and e.get('relation'):
             left, right = sid('N-', key), sid('N-', peer)
@@ -420,9 +434,13 @@ def analyze(snapshot, imported=()):
                                     'evidence': sorted(active_proofs[key])}
                                    for key, values in sorted(active_sets.items())]}
     coverage = sorted({(e['source'], e['scope'], e['kind']) for e in all_items.values()})
-    return {'time': snapshot.get('time'), 'counts': counts, 'devices': devices, 'subnets': subnets,
-            'links': relationships, 'conflicts': issues, 'evidence': all_items,
-            'coverage': [list(row) for row in coverage]}
+    report = {'time': snapshot.get('time'), 'counts': counts, 'devices': devices, 'subnets': subnets,
+              'links': relationships, 'conflicts': issues, 'evidence': all_items,
+              'coverage': [list(row) for row in coverage]}
+    if 'deep_observations' in snapshot:
+        from deep_report import enrich
+        enrich(report, by_evidence, sid, snapshot)
+    return report
 
 
 def compare(current, previous):

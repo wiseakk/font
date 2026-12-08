@@ -65,6 +65,20 @@
 .upload-picker input { position: absolute; width: 1px; min-width: 0; height: 1px; padding: 0; opacity: 0; }
 .upload-picker:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; }
 .upload-picker span { overflow-wrap: anywhere; }
+.coverage-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 12px; margin-block: 18px; }
+.coverage-count { min-width: 0; padding: 10px 0; border-top: 1px solid var(--line); }
+.coverage-count dt { font-weight: 650; }
+.coverage-count dd { margin: 4px 0; color: var(--accent); font-size: 1.65rem; line-height: 1.25; }
+.deep-conclusion { display: grid; gap: 8px; }
+.conclusion-section { padding-block-start: 10px; border-top: 1px solid var(--line); }
+.conclusion-section h3 { margin-bottom: 4px; }
+.import-preview { padding-top: 14px; border-top: 1px solid var(--line); }
+.import-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 8px; margin-block: 10px; }
+.import-fields input, .import-fields select { min-width: 0; width: 100%; }
+.import-fields [hidden] { display: none; }
+.import-scroll { overflow: auto; margin-block: 10px; }
+.import-scroll table { border-collapse: collapse; width: 100%; }
+.import-scroll :is(td, th) { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--line); }
 @media (max-width: 680px) {
   .intel-grid { grid-template-columns: minmax(0, 1fr); }
   .intel-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -75,4 +89,5 @@
   .compose-actions button { padding-inline: 8px; font-size: .82rem; }
   .chat-control, .chat-control select { width: 100%; }
   .question-suggestions button { min-height: 54px; }
+  .import-scroll :is(td, th):nth-child(n+4) { display: none; }
 }

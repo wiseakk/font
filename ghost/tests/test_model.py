@@ -192,6 +192,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 blocks = [block('fact', '', refs)]
             else:
                 blocks = [block('explanation', 'Маршрут описывает, куда передать пакет на следующем шаге.')]
+        elif packet['question'] == 'Что можно сказать об этом устройстве?' and packet['focus']:
+            target = next(item for item in packet['facts'] if item['kind'] == 'device' and item.get('node') in packet['focus'])
+            blocks = [block('analysis', 'Назначение узла можно уточнить по его административной записи и объявлению службы.', [target['ref']])]
         elif refs:
             if packet['history']:
                 text = 'Уточнение к **предыдущему вопросу**. Логические связи описывают маршрутизацию, а физические требуют отдельных источников.'

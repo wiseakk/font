@@ -9,6 +9,7 @@ import threading
 import time
 
 from infrastructure import CERTAINTY, ROLES, clean, compare
+from deep_report import RULES
 
 CONTEXTS = (4096, 8192, 16384, 32768)
 LENGTHS = (512, 1024, 2048, 4096)
@@ -39,6 +40,16 @@ SYSTEM = """Ты GHOST, русский сетевой аналитик для н
 включая устаревшие. LLDP/CDP описывает соседство сетевых портов и не объясняет этот кэш. Таблица DHCP
 содержит выданные аренды, а не наблюдения запросов. Пробел в данных сам по себе не доказывает
 недоступность или её причину. Объясняй такие пробелы как ограничения источника.
+Соблюдай checks из контекста. По общему обзору переходи от краткого вывода к устройствам,
+связям, службам, наблюдениям и пробелам. Не дублируй один факт. Для гипотезы нужна конкретная
+улика, а не только счётчик или отсутствие данных.
+Факт socket_summary обобщает сокеты, включая неизвестные приложения. Нельзя отрицать
+IPv6, UDP и сокеты, если они перечислены в данных. В режиме masked адреса могут быть скрыты.
+Сокет TCP/UDP на loopback применяет сетевой стек локально. Он отличается от Unix-сокета.
+Привязка вне loopback не подтверждает доступ с другого устройства.
+По привязке прокси нельзя установить NAT. Привязка IPv6 с wildcard может принимать IPv4
+в зависимости от настроек. При сравнении IPv4 и IPv6 разделяй привязку и поддержку протокола.
+Слушающий сокет не подтверждает передачу пакетов, перехват трафика или связь между приложениями.
 Без снимка или при пробеле скажи, что известно, чего не хватает и почему. Не выдумывай refs.
 Предлагай пассивные проверки и разрешённые административные источники. Не предлагай перехват,
 активное сканирование, эксплуатацию, скрытые действия или подбор паролей.
@@ -83,6 +94,32 @@ LLDP_AS_CACHE = re.compile(r'(?:к[эе]ш|таблиц\w+ сосед\w*)\s*\((?
                            r'(?:протокол\w*\s*)?(?:LLDP|CDP)', re.I)
 CACHE_CAUSE = re.compile(r'к[эе]ш\s+(?:linux\s+)?не\s+обновля\w*\s+(?:из-за|потому что)', re.I)
 ACTIVE_SCAN = re.compile(r'\b(?:активн\w+|массов\w+)\s+сканирован\w+', re.I)
+ASSERTION = r'(?:доказыва\w*|подтвержда\w*|означа\w*|указыв\w*\s+на|свидетельству\w*\s+о)'
+NEGATED = re.compile(r'\b(?:не\s+(?:мож\w+\s+)?' + ASSERTION + r'|нельзя|не\s+следует)\b', re.I)
+OVERCLAIMS = {
+    'address_families': re.compile(r'ipv4[^.!?\n]*ipv6[^.!?\n]*' + ASSERTION + r'[^.!?\n]*(?:сегментац|vlan|изол)', re.I),
+    'host_role': re.compile(r'(?:сокет\w*|порт\w*)[^.!?\n]*' + ASSERTION + r'[^.!?\n]*серверн\w+\s+рол', re.I),
+    'topology': re.compile(r'маршрут\w*[^.!?\n]*' + ASSERTION + r'[^.!?\n]*физическ\w+\s+(?:тополог|схем|соедин)', re.I),
+    'port_reuse': re.compile(r'(?:порт\w*[^.!?\n]*динамическ|повтор\w*[^.!?\n]*порт\w*)[^.!?\n]*' + ASSERTION +
+                             r'[^.!?\n]*динамическ', re.I),
+    'privacy': re.compile(r'обезлич\w*[^.!?\n]{0,80}(?:нет|отсутств\w*)[^.!?\n]{0,40}(?:исходн\w+|реальн\w+)\s+ip', re.I),
+    'coverage': re.compile(r'(?:обнаруженн\w+\s+(?:узл\w+|устройств\w*)|выборк\w+)[^.!?\n]*'
+                           r'(?:равн\w+|' + ASSERTION + r')[^.!?\n]*(?:всех устройств|полн\w+\s+состав)', re.I),
+}
+DENIALS = {
+    'ipv6': re.compile(r'(?:отсутств\w+|\bнет\b|не вид\w+|не обнаруж\w+)[^.!?\n]{0,30}ipv6[ -]*адрес', re.I),
+    'sockets': re.compile(r'(?:сокет\w*[^.!?\n]{0,35}(?:не отражен\w*|не обнаружен\w*|отсутств\w*)'
+                          r'|(?:отсутств\w+|\bнет\b|не видно)[^.!?\n]{0,25}(?:локальн\w+\s+)?сокет)', re.I),
+    'udp': re.compile(r'(?:не видно|не обнаружен\w*|\bнет\b|отсутств\w+)[^.!?\n]{0,60}'
+                      r'(?:udp|за пределами tcp)', re.I),
+    'owners': re.compile(r'(?:нет данных о процесс|не вид\w+\s+ни одного процесс|'
+                         r'не подтвержда\w*[^.!?\n]{0,45}какие[^.!?\n]{0,30}процессы)', re.I),
+}
+PHYSICAL = re.compile(r'(?:кабел\w*|физическ\w+\s+(?:линк\w*|соедин\w*|связ\w*|схем\w*|тополог\w*)'
+                      r'|соедин\w*\s+(?:между собой\s+)?через\s+[^.!?]{0,35}коммут\w*)', re.I)
+TRAFFIC_FROM_BINDING = re.compile(r'\b(?:это подтвержда\w*)\s+активност\w*\s+процесс\w*\s+в сети'
+                                  r'|(?:привяз\w*|wildcard)[^.!?\n]{0,75}(?:перехватыва\w*|маршрутизац\w+ трафика)', re.I)
+PROXY_AI = re.compile(r'\bпрокси\b[^.!?\n]{0,110}(?:\bOllama\b|\bлокальн\w+\s+модел\w+)', re.I)
 COUNTS = {'known': 'Учтено узлов в выборке', 'unresolved': 'Не отнесено к отдельным узлам',
           'unknown_roles': 'Роль не установлена', 'neighbors': 'Записи соседского кэша',
           'leases': 'Записи DHCP', 'subnets': 'Диапазоны по префиксам', 'links': 'Связи на карте'}
@@ -171,6 +208,12 @@ def make_context(report, question, previous=None, options=None, history=()):
             break
     if not report:
         return packet, {}
+    deep = report.get('deep', {})
+    if deep:
+        packet['privacy'] = 'own' if own else 'masked'
+        packet['addresses_observed'] = any(node.get('addresses') for node in current)
+        packet['checks'] = [{'rule': code, 'observed': row['applicable'], 'limit': RULES[code]}
+                            for code, row in deep['rules'].items()]
     aliases.update({node['id']: f'Подсеть {number}' for number, node in enumerate(report['subnets'], 1)})
     node_lookup = {node['id']: node for node in current}
 
@@ -189,12 +232,54 @@ def make_context(report, question, previous=None, options=None, history=()):
     quantities.update(neighbors=counts['source_rows'].get('neighbor', 0), leases=counts['source_rows'].get('dhcp', 0),
                       subnets=len(report['subnets']), links=len(report['links']))
     observed_kinds = sorted({row['kind'] for row in records.values()})
+    families = sorted({ipaddress.ip_address(a).version for node in current for a in node['addresses']})
+    sockets = { (bind['protocol'], bind['address'], bind['port']): bind
+                for ref in deep.get('services', []) for bind in records[ref]['binds'] }
+    protocols = sorted({key[0] for key in sockets})
+    owner_groups = sum(records[ref]['confirmed_owner'] for ref in deep.get('services', []))
+    observed = {'address_families': families, 'socket_count': len(sockets), 'socket_protocols': protocols,
+                'identified_owner_groups': owner_groups}
     add('coverage', '\n'.join(f'{COUNTS[key]}: {value}' for key, value in quantities.items()),
-        {**quantities, 'observed_kinds': observed_kinds},
+        {**quantities, 'observed_kinds': observed_kinds, **observed},
         [row['id'] for row in records.values()][:8], 0)
     for index, row in enumerate(counts.get('active_by_source', ()), 1):
         add('active_clients', f"Активных клиентов в последнем отчёте источника {index}: {row['nodes']}",
             {'report_number': index, 'active': row['nodes'], 'rows': row['rows']}, row.get('evidence', []), 4)
+    if deep:
+        if sockets:
+            add('socket_summary', f'Локальных TCP/UDP-привязок: {len(sockets)}. Видны привязки '
+                + ', '.join(protocol.upper() for protocol in protocols) + '. Назначение зависит от процесса и настроек.',
+                {'binding_count': len(sockets), 'protocols': protocols, 'identified_owner_groups': owner_groups,
+                 'reach': sorted({bind['reach'] for bind in sockets.values()})}, deep['services'], 1)
+        for key, title in [('local', 'Известны по источникам Linux'), ('router', 'Клиенты маршрутизатора по отчётам'),
+                           ('lease', 'Срок DHCP-аренды действовал на момент анализа'),
+                           ('active', 'С недавним подтверждением активности')]:
+            value = deep['counts'][key]
+            available = key == 'local' or deep.get('availability', {}).get(key, False)
+            suffix = str(value['nodes']) if available else 'источник недоступен или не предоставлен'
+            statistic = {'nodes': value['nodes']} if available else {'known': False}
+            add('source_count', f'{title}: {suffix}', {'measure': key, **statistic}, value['evidence'], 2)
+        for code, check in deep['rules'].items():
+            if check['applicable'] and check['evidence']:
+                add('interpretation_rule', check['text'], {'rule': code}, check['evidence'], 2)
+        for ref in deep['services']:
+            service = records[ref]
+            if service['category'] == 'unknown':
+                continue
+            data = {'application': service['category'], 'purpose_basis': 'inferred_from_process_name',
+                    'bindings': sorted({row['reach'] for row in service['binds']}),
+                    'protocols': sorted({row['protocol'] for row in service['binds']}),
+                    'binding_count': len(service['binds']), 'owner_observed': service['confirmed_owner']}
+            add('service_group', service['application'] + (' · только loopback' if not service['listens_nonloopback']
+                                                           else ' · есть привязки вне loopback'), data, [ref], 2)
+        for ref in deep['tunnels']:
+            item = records[ref]
+            add('tunnel', 'Тип интерфейса по Linux: ' + item['topic'], {'interface_type': item['topic']}, [ref], 2)
+        for ref in deep.get('local_apis', []):
+            item = records[ref]
+            add('service_group', item['application'] + ' · локальный API ответил при поиске моделей',
+                {'application': item['category'], 'purpose_basis': 'confirmed_local_loopback_api',
+                 'owner_observed': False}, [ref], 1)
     for node in current:
         ident = node['id']
         roles = [{'role': value['role'], 'basis': value['confidence']} for value in node['roles']]
@@ -220,6 +305,8 @@ def make_context(report, question, previous=None, options=None, history=()):
     for key, entry in records.items():
         kind = entry['kind']
         if kind not in OBSERVATIONS:
+            continue
+        if deep and kind == 'local_service':
             continue
         detail, topic = entry.get('detail', ''), entry.get('topic', '')
         state = entry.get('state')
@@ -335,6 +422,29 @@ def validate_block(value, index):
         raise AnswerError('Модель вернула только ссылки без объяснения.')
     if kind == 'explanation' and NETWORK_REFERENCE.search(text):
         raise AnswerError('Общее пояснение содержит утверждение о конкретной сети без ссылок.')
+    for sentence in re.split(r'(?<=[.!?…])\s+|\n+', text):
+        for rule, pattern in OVERCLAIMS.items():
+            if pattern.search(sentence) and not NEGATED.search(sentence):
+                raise AnswerError(RULES[rule])
+        if TRAFFIC_FROM_BINDING.search(sentence) and not NEGATED.search(sentence):
+            raise AnswerError('Привязка сокета не доказывает передачу пакетов, маршрутизацию или перехват трафика.')
+    if kind in ('gap', 'analysis', 'hypothesis'):
+        observed = next((row['data'] for row in index.values() if row['data']['kind'] == 'coverage'), {})
+        if 6 in observed.get('address_families', []) and DENIALS['ipv6'].search(text):
+            raise AnswerError('В источниках есть адреса IPv6. Обезличивание не удаляет их из снимка.')
+        if observed.get('socket_count') and DENIALS['sockets'].search(text):
+            raise AnswerError('В снимке есть сведения о локальных сокетах.')
+        if 'udp' in observed.get('socket_protocols', []) and DENIALS['udp'].search(text):
+            raise AnswerError('В снимке есть привязки UDP.')
+        if observed.get('identified_owner_groups') and DENIALS['owners'].search(text):
+            raise AnswerError('Источник сопоставил часть сокетов с процессами.')
+        if kind == 'hypothesis' and re.search(r'\bNAT\b|трансляц\w+ (?:сетев\w+ )?адрес', text, re.I):
+            raise AnswerError('По привязкам и маршрутам нельзя установить работу NAT. В снимке нет правил трансляции.')
+        if kind == 'hypothesis' and PROXY_AI.search(text):
+            raise AnswerError('Отдельные слушающие сокеты прокси и Ollama не подтверждают связь между приложениями.')
+        if kind == 'hypothesis' and PHYSICAL.search(text) and not any(
+                row['data'].get('relation') in ('lldp', 'learned_port', 'declared_physical') for row in sources):
+            raise AnswerError('Для гипотезы о физическом подключении нужны сведения о портах, LLDP или инвентарные связи.')
     if CACHE_LIVENESS.search(text):
         raise AnswerError('Соседский кэш не подтверждает текущую доступность узлов.')
     if LLDP_AS_CACHE.search(text):
@@ -347,6 +457,10 @@ def validate_block(value, index):
         raise AnswerError('В снимке нет наблюдений DHCP-пакетов. Запись об аренде не подтверждает запрос.')
     if kind == 'hypothesis' and not re.search(r'\b(?:возможно|может|вероятно|предполож\w+|гипотез\w+)', text, re.I):
         raise AnswerError('Гипотеза сформулирована как установленный факт.')
+    if kind == 'hypothesis' and not any(row['data']['kind'] in (
+            'device', 'link', 'neighbor', 'conflict', 'tunnel', 'gateway', 'service_group', 'advertisement')
+            and row['evidence'] for row in sources):
+        raise AnswerError('Для гипотезы нужно конкретное наблюдение об узле, приложении или связи.')
     if kind == 'analysis' and ROLE_ASSERTION.search(text):
         confirmed = {r['role'] for row in sources for r in row['data'].get('roles', []) if r['basis'] == 'confirmed'}
         for match in ROLE_ASSERTION.findall(text):
@@ -376,6 +490,7 @@ class Blocks:
         self.body, self.offset = '', 0
         self.items, self.warnings = [], []
         self.count = 0
+        self.shown_facts, self.shown_text = set(), set()
 
     def append(self, chunk):
         self.body += chunk
@@ -403,6 +518,20 @@ class Blocks:
             except AnswerError as exc:
                 self.warnings.append(str(exc))
             else:
+                if block['kind'] == 'fact':
+                    fresh = []
+                    for fact in block['facts']:
+                        if fact['text'] not in self.shown_facts:
+                            self.shown_facts.add(fact['text'])
+                            fresh.append(fact)
+                    if not fresh:
+                        continue
+                    block['facts'] = fresh
+                else:
+                    key = re.sub(r'[^\w]+', '', block['text'].casefold())
+                    if key in self.shown_text:
+                        continue
+                    self.shown_text.add(key)
                 self.items.append(block)
                 self.progress(self.items[:])
 
@@ -533,7 +662,7 @@ class LocalOllama:
             result = self.generate(model, packet, index, options, signal, self.timeout, progress)
         except RejectedAnswer as exc:
             result = {'status': 'answer', 'items': [], 'warnings': [str(exc)]}
-        if any(block['kind'] in ('analysis', 'explanation', 'hypothesis') for block in result['items']):
+        if any(block['kind'] in ('analysis', 'explanation') for block in result['items']):
             return result
         if signal.event.is_set():
             raise InterruptedError
