@@ -42,15 +42,6 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(peers[0]['source'], '/proc/net/arp')
         self.assertIn('NUD Unknown', peers[0]['detail'])
 
-    def test_changes_ignore_time_but_report_real_changes(self):
-        before = ghost.collect()
-        after = json.loads(json.dumps(before))
-        record = next(f for f in after['facts'] if f['confidence'] == 'confirmed')
-        record['time'] = '2000-01-01T00:00:00Z'
-        self.assertEqual(ghost.changes(before, after), [])
-        record['detail'] += ' changed'
-        self.assertEqual(len(ghost.changes(before, after)), 2)
-
     def test_mdns_keeps_only_cached_service_ptrs(self):
         cache = [{'key': {'type': 12, 'name': '_http._tcp.local'}, 'rrs': [{}]},
                  {'key': {'type': 12, 'name': '_ssh._tcp.local'}, 'rrs': []},
@@ -177,7 +168,7 @@ class FirmwareTests(unittest.TestCase):
         self.assertRegex(result.stdout, r'\d{4}-.* UART ACK')
         self.assertEqual(len(result.stdout.splitlines()), 1)
         self.assertEqual(self.status()['agent'], 'online')
-        self.assertTrue(self.status()['rows'])
+        self.assertIn('summary:local', self.status()['rows'])
 
     def test_bad_uart_frames_leave_previous_snapshot_untouched(self):
         now = time.monotonic

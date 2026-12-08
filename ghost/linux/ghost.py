@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 
+from intelligence import Intelligence
 from wire import BAUDS, Link
 
 
@@ -326,28 +327,6 @@ def add_address(add, addr, prefix, device, source):
         pass
 
 
-def changes(previous, snapshot):
-    if previous is None:
-        return []
-    def grouped(data):
-        result = collections.defaultdict(set)
-        for f in data['facts']:
-            if f['confidence'] != 'unknown' and f['entity'] not in {'Neighbor table', 'Local sockets'}:
-                result[f['kind'], f['source']].add((f['entity'], f['via'], f['detail']))
-        return result
-
-    before, after = grouped(previous), grouped(snapshot)
-    comparable = set(map(tuple, previous['sources'])) & set(map(tuple, snapshot['sources']))
-    events = []
-    for kind, source in sorted(comparable):
-        for sign, delta in [('Added', after[kind, source] - before[kind, source]),
-                            ('Removed', before[kind, source] - after[kind, source])]:
-            for entity, via, detail in sorted(delta):
-                events.append(dict(kind='event', entity=f'{sign} {kind}: {entity}', via=via, detail=detail,
-                                   source=source, time=snapshot['time'], confidence='confirmed'))
-    return events
-
-
 def diagnose(target, port):
     ip = ipaddress.ip_address(target)
     runtime = Path(os.environ.get('XDG_RUNTIME_DIR') or Path.home() / '.cache')
@@ -407,13 +386,12 @@ def main():
         except ValueError as error:
             parser.error(str(error))
 
-    link = previous = None
+    link = None
+    intelligence = Intelligence()
     try:
         while True:
             snapshot = collect()
-            events = changes(previous, snapshot)
-            previous = {'facts': snapshot['facts'][:], 'sources': snapshot['sources']}
-            snapshot['facts'].extend(events)
+            snapshot['notes'] = intelligence.update(snapshot)
             if args.check:
                 snapshot['facts'].append(diagnose(args.check[0], int(args.check[1])))
             if not args.uart:

@@ -26,7 +26,8 @@ def row(fact):
 
 
 def frames(snapshot, ident, maximum=MAX_SNAPSHOT):
-    records = sorted(snapshot['facts'], key=lambda f: f['confidence'] != 'unknown')
+    # Analysis entries reuse v1 event records and travel before bulk evidence.
+    records = snapshot.get('notes', []) + sorted(snapshot['facts'], key=lambda f: f['confidence'] != 'unknown')
     selected = b''
     count = 0
     omitted = 0

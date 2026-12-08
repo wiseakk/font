@@ -11,16 +11,23 @@
   <header>
     <h1>GHOST</h1>
     <p id="status" role="status">Подключение к ESP…</p>
+    <details class="system"><summary>Устройство</summary><p id="system-metrics"></p></details>
   </header>
   <nav aria-label="Разделы">
-    <button data-tab="Overview" aria-current="page">Overview</button>
-    <button data-tab="Discovery">Discovery</button>
-    <button data-tab="Topology">Topology</button>
-    <button data-tab="Inspector">Inspector</button>
-    <button data-tab="Events">Events</button>
+    <button data-tab="Intelligence" aria-current="page">Обзор</button>
+    <button data-tab="Devices">Узлы</button>
+    <button data-tab="Map">Карта</button>
+    <button data-tab="Investigation">Investigation</button>
     <button data-tab="Messenger">Messenger<span id="badge" hidden></span></button>
-    <button data-tab="Cyber Range">Cyber Range</button>
-    <button data-tab="Settings">Settings</button>
+    <details class="nav-more">
+      <summary>Ещё</summary>
+      <div class="secondary-nav">
+        <button data-tab="Events">Журнал</button>
+        <button data-tab="Compare">Снимки</button>
+        <button data-tab="Cyber Range">Cyber Range</button>
+        <button data-tab="Settings">Настройки</button>
+      </div>
+    </details>
   </nav>
   <main>
     <section id="network" aria-label="Сведения о сети"></section>

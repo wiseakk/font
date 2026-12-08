@@ -1,5 +1,5 @@
-# GHOST
+# GHOST 2.0
 
-Пассивный инвентарь сети Linux, автономный чат на NodeMCU Amica V2 и учебные HTTP, DNS и TCP сервисы на loopback.
+Русскоязычная интерпретация пассивного инвентаря Linux, автономный чат на NodeMCU Amica V2 и учебные HTTP, DNS и TCP сервисы на loopback.
 
 [Сборка, прошивка, запуск и проверка](docs/README.md)
