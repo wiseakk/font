@@ -4,6 +4,8 @@
 #include <new>
 #include "chat.h"
 #include "http.h"
+#include "tools.h"
+#include "radar.h"
 
 namespace {
 using namespace ghost;
@@ -11,6 +13,8 @@ WiFiServer server(80);
 WiFiClient client;
 Wire wire;
 Chat chat;
+Radar radar;
+Job job;
 Request request;
 uint32_t clientSince, bootId;
 uint32_t lastTick;
@@ -29,8 +33,8 @@ bool outputFailed;
 
 bool validKey(const char* key) {
     const size_t size = strlen(key);
-    if (size < 16 || size > 63) return false;
-    for (; *key; ++key) if (*key < 33 || *key > 126) return false;
+    if (size < 8 || size > 63) return false;
+    for (; *key; ++key) if (*key < 32 || *key > 126) return false;
     return true;
 }
 
@@ -51,10 +55,15 @@ bool configure(const char* key) {
 
 void sendLine(const char* line) { Serial.println(line); }
 
+bool extension(size_t count, char** fields, uint32_t now, Wire::Reply reply) {
+    return job.frame(count, fields, now, reply);
+}
+void radarDone(void* result, STATUS status) { radar.finish(result, status, millis()); }
+
 void pollUart() {
     wire.expire(millis());
     for (unsigned budget = 1024; budget && Serial.available(); --budget)
-        wire.feed(static_cast<char>(Serial.read()), millis(), sendLine, configure);
+        wire.feed(static_cast<char>(Serial.read()), millis(), sendLine, configure, extension);
 }
 
 void startAp() {
@@ -153,6 +162,36 @@ void status(uint32_t now) {
     emit('}');
 }
 
+void jobStatus(uint32_t now) {
+    job.expire(now);
+    headers(200, "application/json");
+    format("{\"available\":%s,\"id\":%lu,\"state\":", job.available(now) ? "true" : "false",
+           static_cast<unsigned long>(job.id));
+    quote(job.state);
+    emit(",\"rows\":");
+    quote(!strcmp(job.state, "done") ? job.rows : "");
+    emit('}');
+}
+
+void radarStatus(uint32_t now) {
+    headers(200, "application/json");
+    const char* state = radar.running ? "running" : radar.failed ? "error" : radar.haveResult ? "done" : "idle";
+    format("{\"state\":\"%s\",\"total\":%u,\"age_ms\":", state, radar.total);
+    if (radar.haveResult) format("%lu", static_cast<unsigned long>(uint32_t(now - radar.measured)));
+    else emit("null");
+    emit(",\"counts\":[");
+    for (unsigned i = 0; i < 14; ++i) format("%s%u", i ? "," : "", radar.channels[i]);
+    emit("],\"aps\":[");
+    for (unsigned i = 0; i < radar.size; ++i) {
+        const auto& ap = radar.points[i];
+        format("%s{\"channel\":%u,\"rssi\":%d,\"security\":%u,\"ssid\":",
+               i ? "," : "", ap.channel, ap.rssi, ap.security);
+        quote(ap.ssid);
+        emit('}');
+    }
+    emit("]}");
+}
+
 void history(const User& user, uint32_t now) {
     const uint64_t readAt = uptime(now);
     headers(200, "application/json");
@@ -182,6 +221,7 @@ void history(const User& user, uint32_t now) {
         const uint64_t age = readAt - msg.sentAt;
         if (age <= UINT32_MAX) format(",\"age_ms\":%lu", static_cast<unsigned long>(age));
         else emit(",\"age_ms\":null");
+        if (msg.replyTo) format(",\"reply_to\":%lu", static_cast<unsigned long>(msg.replyTo));
         emit('}');
         comma = true;
     }
@@ -212,6 +252,26 @@ void handle(uint32_t now) {
     if (strncmp(path, "/api/", 5)) return plain(404, "Not found");
     if (!request.api) return plain(403, "X-Ghost required");
     if (get && !strcmp(path, "/api/status")) return status(now);
+    if (!strcmp(path, "/api/radar")) {
+        if (get) return radarStatus(now);
+        if (strcmp(request.body, "scan")) return plain(400, "Invalid action");
+        const int code = radar.start(now, radarDone);
+        if (code != 202) return plain(code, "Radar unavailable or cooling down");
+        return radarStatus(now);
+    }
+    if (!strcmp(path, "/api/job")) {
+        if (get) return jobStatus(now);
+        const int code = job.start(request.body, now);
+        if (code != 202) return plain(code, code == 503 ? "Linux tools offline" : "Job rejected");
+        return jobStatus(now);
+    }
+    if (!get && !strcmp(path, "/api/job/cancel")) {
+        uint32_t id;
+        if (!number(request.body, id)) return plain(400, "Invalid job");
+        job.cancel(id);
+        return jobStatus(now);
+    }
+
 
     chat.expire(now);
     if (!get && !strcmp(path, "/api/join")) {
@@ -231,13 +291,22 @@ void handle(uint32_t now) {
     if (get && !strcmp(path, "/api/messages")) return history(*user, now);
     if (!get && !strcmp(path, "/api/nick"))
         return chat.rename(*user, request.body) ? plain(204) : plain(409, "Nickname invalid or taken");
-    if (!get && !strcmp(path, "/api/send")) {
+    const bool responding = !strcmp(path, "/api/reply");
+    if (!get && (!strcmp(path, "/api/send") || responding)) {
         char* content = strchr(request.body, '\n');
         if (!content) return plain(400, "Recipient required");
         *content++ = 0;
         uint32_t to;
         if (!number(request.body, to)) return plain(400, "Invalid recipient");
-        const int result = chat.send(*user, to, content, now, uptime(now));
+        uint32_t replyTo = 0;
+        if (responding) {
+            char* body = strchr(content, '\n');
+            if (!body) return plain(400, "Reply ID required");
+            *body++ = 0;
+            if (!number(content, replyTo) || !replyTo) return plain(400, "Invalid reply ID");
+            content = body;
+        }
+        const int result = chat.send(*user, to, content, now, uptime(now), replyTo);
         return plain(result, result == 204 ? "" : "Message rejected");
     }
     plain(404, "Not found");
@@ -297,5 +366,7 @@ void loop() {
     }
     pollHttp();
     chat.expire(millis());
+    radar.tick(millis());
+    job.expire(millis());
     yield();
 }

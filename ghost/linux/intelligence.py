@@ -139,6 +139,13 @@ def semantic_events(previous, current):
             if prior != latest:
                 yield source, identity, prior, latest
 
+    prior_links = {row['entity']: row for row in previous.get('health', [])}
+    for row in current.get('health', []):
+        old = prior_links.get(row['entity'])
+        now_carrier = field(row, 'carrier')
+        if old and now_carrier in ('0', '1') and field(old, 'carrier') in ('0', '1') and field(old, 'carrier') != now_carrier:
+            detail = 'Появилась несущая' if now_carrier == '1' else 'Пропала несущая'
+            result.append(note('log:link', 'Изменилось состояние канала', f"{row['entity']} · {detail}", now, row['source']))
     for source, (family, table), old, new in compare_groups(
         'route', lambda f: (('IPv6' if ':' in gateway(f) else 'IPv4', field(f, 'table')),
                             f"{gateway(f)} ({f['via'] or 'интерфейс неизвестен'})"),
@@ -177,7 +184,7 @@ class Intelligence:
 
     def update(self, snapshot):
         events = semantic_events(self.previous, snapshot)
-        priority = {'log:gateway': 0, 'log:source': 1, 'log:address': 2, 'log:dns': 3, 'log:peer': 4}
+        priority = {'log:gateway': 0, 'log:source': 1, 'log:address': 2, 'log:dns': 3, 'log:link': 4, 'log:peer': 5}
         events.sort(key=lambda event: priority[event['via']])
         for event in reversed(events[:4]):
             self.journal.appendleft(event)

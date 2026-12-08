@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Read Linux network state without transmitting discovery traffic."""
 import argparse
+import getpass
+import stat
 import collections
 import datetime as dt
 import fcntl
@@ -207,6 +209,18 @@ def collect():
                 if entry.get('lladdr') and not {'FAILED', 'INCOMPLETE'} & set(states.split(',')):
                     arp_candidates.append((entry['dst'], entry['lladdr'], entry.get('dev', ''), source))
 
+    # /etc/hosts is a local name, not a proof of device identity.
+    by_address = {(f['entity'], f['via']) for f in facts if f['kind'] == 'neighbor' and f['via']}
+    aliases = {}
+    if by_address:
+        for line in (read('/etc/hosts') or '').splitlines():
+            chips = line.split('#', 1)[0].split()
+            if len(chips) > 1 and len(chips[1]) <= 63 and all(c.isascii() and (c.isalnum() or c in '.-_') for c in chips[1]):
+                aliases.setdefault(chips[0], chips[1])
+    for address, device in sorted(by_address):
+        if address in aliases:
+            add('neighbor', address, '/etc/hosts', 'name=' + aliases[address], device)
+
     prefixes = {prefix for _, mac, _, _ in arp_candidates if (prefix := eligible_oui(mac))}
     if prefixes:
         database, vendors = oui_matches(prefixes)
@@ -355,29 +369,75 @@ def diagnose(target, port):
                 source='Explicit TCP connect', time=stamp(), confidence=confidence)
 
 
+def ap_password(args):
+    if args.generate:
+        return secrets.token_urlsafe(15)
+    if args.ap_key_file:
+        fd = os.open(args.ap_key_file, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'r', encoding='ascii') as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                raise ValueError('AP key file must be a regular file with permissions 0600')
+            key = source.read(66).rstrip('\r\n')
+    else:
+        if not sys.stdin.isatty():
+            raise ValueError('Use a terminal, --generate or a private --ap-key-file')
+        key = getpass.getpass('Пароль WPA2 (8–63 печатных ASCII символа): ')
+        if key != getpass.getpass('Повторите пароль WPA2: '):
+            raise ValueError('Пароли различаются')
+    if not 8 <= len(key) <= 63 or any(not 32 <= ord(char) <= 126 for char in key):
+        raise ValueError('WPA2 requires 8–63 printable ASCII characters')
+    return key
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--once', action='store_true')
     parser.add_argument('--uart')
     parser.add_argument('--baud', type=int, choices=BAUDS, default=115200)
     parser.add_argument('--interval', type=int, default=30)
-    parser.add_argument('--ap-setup', action='store_true', help='generate and save a random AP password over USB')
+    parser.add_argument('--ap-setup', action='store_true', help='set AP password over USB')
+    setup = parser.add_mutually_exclusive_group()
+    setup.add_argument('--generate', action='store_true', help='generate an AP password explicitly')
+    setup.add_argument('--ap-key-file', type=Path, help='read AP password from a private file')
+    parser.add_argument('--tools', action='store_true', help='serve the restricted browser jobs over UART')
+    parser.add_argument('--allow-tcp', nargs=2, metavar=('IP', 'PORT'))
+    parser.add_argument('--allow-dns', action='store_true')
     parser.add_argument('--check', nargs=2, metavar=('AUTHORIZED_IP', 'TCP_PORT'))
     args = parser.parse_args()
     if not 10 <= args.interval <= 60:
         parser.error('interval must be 10–60 seconds')
+    if not args.ap_setup and (args.generate or args.ap_key_file):
+        parser.error('--generate and --ap-key-file require --ap-setup')
+    if not args.tools and (args.allow_tcp or args.allow_dns):
+        parser.error('--allow-tcp and --allow-dns require --tools')
     if args.ap_setup:
-        if not args.uart or args.check:
-            parser.error('--ap-setup requires --uart and excludes --check')
-        key = secrets.token_urlsafe(18)
-        link = Link(args.uart, args.baud)
+        if not args.uart or args.check or args.tools:
+            parser.error('--ap-setup requires --uart and excludes --check and --tools')
         try:
-            link.handshake()
-            link.configure(key)
-        finally:
-            link.close()
-        print('GHOST-Local WPA2:', key)
+            key = ap_password(args)
+            link = Link(args.uart, args.baud)
+            try:
+                link.handshake()
+                link.configure(key)
+            finally:
+                link.close()
+        except (OSError, ValueError) as error:
+            print(error, file=sys.stderr)
+            return 1
+        print('Пароль WPA2 сохранён.' if not args.generate else 'GHOST-Local WPA2: ' + key)
         return 0
+    if args.tools:
+        if not args.uart or args.once or args.check:
+            parser.error('--tools requires --uart and excludes --once and --check')
+        from agent_tools import serve
+        from net_tools import endpoint
+        if args.allow_tcp:
+            try:
+                args.allow_tcp = endpoint(*args.allow_tcp)
+            except ValueError as error:
+                parser.error(str(error))
+        return serve(args, collect)
     if args.check:
         try:
             if not args.once or not 1 <= int(args.check[1]) <= 65535:
@@ -388,9 +448,12 @@ def main():
 
     link = None
     intelligence = Intelligence()
+    from net_tools import Health
+    health = Health()
     try:
         while True:
             snapshot = collect()
+            snapshot['health'] = health.sample(snapshot['time'])
             snapshot['notes'] = intelligence.update(snapshot)
             if args.check:
                 snapshot['facts'].append(diagnose(args.check[0], int(args.check[1])))

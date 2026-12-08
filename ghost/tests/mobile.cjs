@@ -197,9 +197,16 @@ async function main() {
     await bob.locator(".bubble p").getByText(xss, {exact: true}).waitFor();
     assert.equal(await bob.locator("#messages img").count(), 0);
     assert.ok(await bob.locator("#messages time[datetime]").count());
+    await bob.getByRole("button", {name: "Действия с сообщением"}).first().click();
+    await bob.getByRole("button", {name: "Копировать", exact: true}).click();
+    await bob.getByText(/Скопировано|Текст выделен/).waitFor();
+    await bob.getByRole("button", {name: "Ответить", exact: true}).click();
+    await send(bob, "Получено.");
+    await bob.locator(".reply-quote").getByText(xss, {exact: false}).waitFor();
     await bob.getByRole("button", {name: "К диалогам"}).click();
     await bob.getByRole("button", {name: /^Общий чат(?:, новых: \d+)?$/}).click();
     assert.equal(await bob.locator("#messages").getByText(xss, {exact: true}).count(), 0);
+    await control("TIME 800"); // Respect the firmware's 750 ms send interval.
     await send(bob, "Лаборатория запущена на локальной машине.");
     await bob.locator("#message").focus();
     await bob.setViewportSize({width: 390, height: 475});

@@ -27,7 +27,7 @@ def row(fact):
 
 def frames(snapshot, ident, maximum=MAX_SNAPSHOT):
     # Analysis entries reuse v1 event records and travel before bulk evidence.
-    records = snapshot.get('notes', []) + sorted(snapshot['facts'], key=lambda f: f['confidence'] != 'unknown')
+    records = snapshot.get('notes', []) + snapshot.get('health', [])[:6] + sorted(snapshot['facts'], key=lambda f: f['confidence'] != 'unknown')
     selected = b''
     count = 0
     omitted = 0
@@ -81,18 +81,25 @@ class Link:
 
     def expect(self, expected, deadline, *, startup=False):
         while time.monotonic() < deadline:
+            line = self.receive(deadline)
+            if line == expected:
+                return
+            if line.startswith(b'ERR\t') and (not startup or line == b'ERR\tversion'):
+                raise ValueError(line.decode('ascii', 'replace'))
+        raise TimeoutError('UART response timeout')
+
+    def receive(self, deadline):
+        while time.monotonic() < deadline:
             if b'\n' in self.pending:
                 line, _, self.pending = self.pending.partition(b'\n')
                 line = line.rstrip(b'\r')
-                if line == expected:
-                    return
-                if line.startswith(b'ERR\t') and (not startup or line == b'ERR\tversion'):
-                    raise ValueError(line.decode('ascii', 'replace'))
-                continue
+                if len(line) > MAX_LINE:
+                    raise ValueError('UART reply exceeds frame limit')
+                return line
             if len(self.pending) > MAX_LINE:
                 self.pending.clear()
-            delay = max(0, deadline - time.monotonic())
-            if not select.select([self.fd], [], [], delay)[0]:
+                raise ValueError('UART reply exceeds frame limit')
+            if not select.select([self.fd], [], [], max(0, deadline - time.monotonic()))[0]:
                 break
             block = os.read(self.fd, 512)
             if not block:

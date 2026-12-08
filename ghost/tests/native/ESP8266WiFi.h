@@ -1,7 +1,7 @@
 #pragma once
 #include <string>
 
-constexpr int WIFI_AP = 1, WIFI_OFF = 0;
+constexpr int WIFI_AP = 1, WIFI_OFF = 0, WIFI_AP_STA = 3;
 extern std::string queuedRequest, response;
 class WiFiClient {
     std::string input;
@@ -38,7 +38,7 @@ struct WiFiServer {
 struct IPAddress { IPAddress(int, int, int, int) {} };
 struct WiFiRadio {
     void persistent(bool) {}
-    void mode(int) {}
+    bool mode(int) { return true; }
     void softAPdisconnect(bool) {}
     bool softAP(const char*, const char*, int, bool, int) { return true; }
     bool softAPConfig(IPAddress, IPAddress, IPAddress) { return true; }

@@ -1,4 +1,4 @@
-# GHOST 3.0
+# GHOST 4.0
 
 Русскоязычная интерпретация пассивного инвентаря Linux, автономный чат на NodeMCU Amica V2 и учебные HTTP, DNS и TCP сервисы на loopback.
 

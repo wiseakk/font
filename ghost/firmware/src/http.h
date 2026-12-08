@@ -4,7 +4,7 @@
 
 namespace ghost {
 constexpr size_t MaxHeaders = 4096;
-constexpr size_t MaxBody = 252;
+constexpr size_t MaxBody = 272;
 
 struct Request {
     char method[5]{}, path[96]{}, token[33]{}, buffer[1600]{}, body[MaxBody + 1]{};

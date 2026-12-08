@@ -3,6 +3,7 @@
 #include <iostream>
 
 uint32_t clockOffset = 0;
+extern "C" { scan_done_cb_t pending_scan = nullptr; bss_info* fixture_scan = nullptr; }
 std::string queuedRequest, response, dataDir;
 
 int main(int argc, char** argv) {
@@ -23,7 +24,7 @@ int main(int argc, char** argv) {
                 std::cout << "OK" << std::endl;
             } else if (line.rfind("WIRE ", 0) == 0) {
                 for (size_t i = 5; i + 1 < line.size(); i += 2)
-                    wire.feed(static_cast<char>(std::stoul(line.substr(i, 2), nullptr, 16)), millis(), sendLine);
+                    wire.feed(static_cast<char>(std::stoul(line.substr(i, 2), nullptr, 16)), millis(), sendLine, nullptr, extension);
                 std::cout << "OK" << std::endl;
             } else if (line.rfind("HTTP ", 0) == 0) {
                 response.clear();
@@ -41,5 +42,10 @@ int main(int argc, char** argv) {
             }
         }
         loop();
+        if (pending_scan) {
+            auto callback = pending_scan;
+            pending_scan = nullptr;
+            callback(fixture_scan, OK);
+        }
     }
 }

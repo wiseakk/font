@@ -13,7 +13,7 @@ struct User {
 };
 
 struct Message {
-    uint32_t id = 0, from = 0, to = 0;
+    uint32_t id = 0, from = 0, to = 0, replyTo = 0;
     uint64_t sentAt = 0;
     char nick[NickSize + 1]{}, body[BodySize + 1]{};
     bool visible(uint32_t user) const { return id && (!to || user == from || user == to); }
@@ -72,12 +72,22 @@ public:
         return nullptr;
     }
 
-    int send(User& user, uint32_t to, const char* body, uint32_t now, uint64_t uptime) {
+    int send(User& user, uint32_t to, const char* body, uint32_t now, uint64_t uptime, uint32_t replyTo = 0) {
         if (!validText(body, BodySize) || to == user.id) return 400;
         if (to) {
             bool found = false;
             for (const auto& other : users) if (other.id == to && validSession(other, now)) found = true;
             if (!found) return 404;
+        }
+        if (replyTo) {
+            bool sameThread = false;
+            for (const auto& earlier : messages) {
+                if (earlier.id != replyTo) continue;
+                sameThread = to == 0 ? earlier.to == 0 :
+                    (earlier.from == user.id && earlier.to == to) ||
+                    (earlier.from == to && earlier.to == user.id);
+            }
+            if (!sameThread) return 404;
         }
         if (user.hasSent && uint32_t(now - user.sent) < 750) return 429;
         user.sent = now;
@@ -88,6 +98,7 @@ public:
         message.from = user.id;
         message.to = to;
         message.sentAt = uptime;
+        message.replyTo = replyTo;
         strcpy(message.nick, user.nick);
         strcpy(message.body, body);
         return 204;

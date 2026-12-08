@@ -192,6 +192,67 @@ class FirmwareTests(unittest.TestCase):
         self.assertEqual(self.status()['rows'], previous)
         self.link.publish(snapshot)
 
+    def test_radar_job_and_chat_can_share_http_and_uart(self):
+        from agent_tools import result_frames
+        deadline = lambda: time.monotonic() + 2
+        self.assertEqual(self.http('/api/job', b'lab\thttp')[0], 503)
+        self.link.send(b'P\t1\n', deadline())
+        self.link.expect(b'J\tidle', deadline())
+        started = json.loads(self.http('/api/job', b'lab\thttp')[1])
+        self.assertEqual(started['state'], 'queued')
+        job_id = started['id']
+        self.link.send(b'P\t1\n', deadline())
+        self.link.expect(f'J\tstart\t{job_id}\tlab\thttp'.encode(), deadline())
+        token = self.join('Tester')
+        self.http('/api/radar', b'scan')
+        self.assertEqual(self.http('/api/send', b'0\nhello', token)[0], 204)
+        radar = json.loads(self.http('/api/radar')[1])
+        self.assertEqual(radar['total'], 2)
+        self.assertEqual(radar['counts'][0], 1)
+        self.assertNotIn('bssid', str(radar).lower())
+        self.assertEqual(self.http('/api/radar', b'scan')[0], 429)
+        for frame in result_frames(job_id, [('protocol', 'http'), ('Status', '200 OK')]):
+            self.link.send(frame, deadline())
+        self.link.expect(b'Q\tOK', deadline())
+        report = json.loads(self.http('/api/job')[1])
+        self.assertEqual(report['state'], 'done')
+        self.assertIn('200 OK', report['rows'])
+        self.assertEqual(self.messages(token)['messages'][0]['body'], 'hello')
+
+    def test_cancel_stale_job_and_reject_bad_checksum(self):
+        from agent_tools import result_frames
+        deadline = lambda: time.monotonic() + 2
+        self.link.send(b'P\t1\n', deadline())
+        self.link.expect(b'J\tidle', deadline())
+        job = json.loads(self.http('/api/job', b'dns\texercise.test')[1])
+        ident = job['id']
+        self.link.send(b'P\t1\n', deadline())
+        self.link.expect(f'J\tstart\t{ident}\tdns\texercise.test'.encode(), deadline())
+        self.assertEqual(json.loads(self.http('/api/job/cancel', str(ident).encode())[1])['state'], 'cancelled')
+        for frame in result_frames(ident, [('TXT', 'discarded')]):
+            self.link.send(frame, deadline())
+        self.link.expect(b'Q\tstale', deadline())
+        self.assertEqual(json.loads(self.http('/api/job')[1])['rows'], '')
+        self.control(b'TIME 1700')
+        ident = json.loads(self.http('/api/job', b'lab\ttcp')[1])['id']
+        self.link.send(b'P\t1\n', deadline())
+        self.link.expect(f'J\tstart\t{ident}\tlab\ttcp'.encode(), deadline())
+        self.link.send(f'T\t{ident}\t0\tkey\tvalue\nT\t{ident}\tE\t1\t0\n'.encode(), deadline())
+        self.link.expect(b'Q\tbad', deadline())
+        self.assertIn('error\ttransfer', json.loads(self.http('/api/job')[1])['rows'])
+
+    def test_replies_stay_inside_the_original_thread(self):
+        alice, bob, guest = (self.join(name) for name in ('Alice', 'Bob', 'Guest'))
+        bob_id = self.messages(bob)['self']
+        alice_id = self.messages(alice)['self']
+        self.assertEqual(self.http('/api/send', f'{bob_id}\nA private message'.encode(), alice)[0], 204)
+        original = self.messages(bob)['messages'][0]['id']
+        self.assertEqual(self.http('/api/reply', f'{alice_id}\n{original}\nPrivate reply'.encode(), bob)[0], 204)
+        self.assertEqual(self.messages(alice)['messages'][-1]['reply_to'], original)
+        self.assertEqual(self.http('/api/reply', f'0\n{original}\nCross-thread'.encode(), bob)[0], 404)
+        self.assertEqual(self.http('/api/reply', f'{alice_id}\n{original}\nGuess'.encode(), guest)[0], 404)
+        self.assertEqual(self.messages(guest)['messages'], [])
+
     def test_messenger_isolation_reconnect_and_bounds(self):
         a, b, c = [self.join(nick) for nick in ('Alice', 'Боб', 'Carol')]
         bob = self.messages(b)['self']
@@ -209,7 +270,7 @@ class FirmwareTests(unittest.TestCase):
         self.assertEqual(self.http('/api/nick', b'Carol', b)[0], 409)
         self.assertEqual(self.http('/api/nick', b'New', b)[0], 204)
         self.assertEqual(self.http('/api/send', b'0\n' + b'x' * 241, a)[0], 400)
-        self.assertEqual(self.http('/api/send', b'x' * 253, a)[0], 413)
+        self.assertEqual(self.http('/api/send', b'x' * 273, a)[0], 413)
         self.assertEqual(self.http('/api/send', b'0\n\xff', a)[0], 400)
         self.assertEqual(self.http('/api/send', b'0\nhello', b, b'Transfer-Encoding: chunked\r\n')[0], 400)
         self.assertEqual(self.control(b'TIME 18001'), b'OK')

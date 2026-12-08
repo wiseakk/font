@@ -21,6 +21,7 @@ let lastMessagesKey = "";
 const peers = new Map();
 const times = new Map();
 const chatDrafts = new Map();
+let replyDraft = null;
 byId("nick").value = settings.getItem("ghost-nick") || "";
 
 async function api(path, body) {
@@ -184,7 +185,7 @@ function reasons(record) {
 }
 
 function makeModel(records) {
-  const raw = records.filter(r => !noteRow(r));
+  const raw = records.filter(r => !noteRow(r) && !(r.kind === "interface" && r.source.endsWith("/statistics")));
   const result = {
     raw,
     nodes: new Map(),
@@ -384,10 +385,536 @@ function staleNotice() {
     network.append(element("p", "Показан последний полученный снимок. Свежих данных пока нет.", "notice"));
   }
 }
+const toolCatalog = [
+  ["devices", "network", "Устройства сети", "Сведения Linux о знакомых адресах и узлах."],
+  ["map", "layers", "Карта инфраструктуры", "Интерфейсы, шлюзы, соседи и подсети на схеме."],
+  ["radar", "wifi", "Wi-Fi Radar", "Измерить видимые точки доступа 2,4 ГГц силами ESP."],
+  ["tcp", "terminal", "Server Inspector", "Проверить одно разрешённое TCP-подключение."],
+  ["dns", "info", "DNS Explorer", "Запросить записи одного имени через DNS Linux."],
+  ["routes", "arrow", "Маршрутизация", "Узнать, куда Linux направляет IPv4 и IPv6."],
+  ["health", "chip", "Network Health", "Посмотреть скорость, ошибки и состояние интерфейсов."],
+  ["chat", "chat", "Messenger", "Общение через точку доступа GHOST."],
+  ["lab", "lab", "Cyber Lab", "Разобрать реальные ответы учебных служб на Linux."]
+];
+function openTool(key) {
+  if (key === "chat" || key === "lab") return selectTab(key);
+  if (key === "devices" || key === "map") { mode = key; return selectTab("network"); }
+  tab = "network";
+  networkView(key);
+}
+function homeTools() {
+  const panel = element("section", "", "surface");
+  panel.id = "tools-directory";
+  panel.append(element("h2", "Инструменты"));
+  const grid = element("div", "", "tool-directory");
+  for (const [key, glyph, title, copy] of toolCatalog) {
+    const item = button("", () => openTool(key), "tool-tile");
+    item.dataset.tool = key;
+    const label = element("span", "", "device-copy");
+    label.append(element("strong", title), element("small", copy));
+    item.append(icon(glyph), label, icon("chevron"));
+    grid.append(item);
+  }
+  panel.append(grid);
+  return panel;
+}
+function toolHeading(title, copy) {
+  network.append(labeledButton("back", "К инструментам", () => selectTab("home"), "quiet back"), heading(title, copy));
+}
+const diagnostics = {tcp: {ip: "", port: "", consent: false}, dns: {name: ""}};
+const toolResults = {};
+let toolAvailable = false;
+let jobTask = null, jobStarting = false;
+const toolError = {
+  "tcp-not-authorized": "Эта пара IP и порта не разрешена при запуске Linux-агента.",
+  "dns-not-authorized": "Для DNS запустите агент с --tools --allow-dns.",
+  "no-resolver": "В /etc/resolv.conf нет адреса DNS, который агент может использовать.",
+  "rate-limit": "Подождите перед повторной проверкой. TCP — 30 с, DNS — 15 с.",
+  "invalid-input-or-response": "Источник вернул неожиданные данные или адрес введён неверно.",
+  "invalid-target": "Введите числовой IP и порт 1–65535.",
+  "local-io": "Локальный источник или учебный сервис недоступен.",
+  "no-snapshot": "Этой версии снимка уже нет у агента. Дождитесь нового снимка.",
+  "transfer": "Получены повреждённые или неполные данные UART.",
+  "previous-job-cancelling": "Предыдущая операция ещё отменяется. Попробуйте через несколько секунд.",
+  "offline": "Нет ответа от ESP или агент перестал принимать команды.",
+  "invalid-task": "Такая операция недоступна."
+};
+const toolHelp = {
+  A: "IPv4-адрес имени.", AAAA: "IPv6-адрес имени.", CNAME: "Псевдоним другого DNS-имени.",
+  MX: "Сервер приёма почты. Меньшее число означает более высокий приоритет.",
+  TXT: "Текст, опубликованный владельцем записи.", NS: "Серверы имён, указанные для зоны."
+};
+const dnsErrors = {
+  answer: "Получен ответ", NODATA: "Имя ответило, записи этого типа нет",
+  NXDOMAIN: "Имя не существует по ответу DNS", SERVFAIL: "Сбой обработки на DNS",
+  REFUSED: "DNS отказал в обработке", FORMERR: "DNS отклонил формат", NOTIMP: "Операция не поддерживается DNS",
+  timeout: "Истёк тайм-аут", "resolver-unreachable": "Резолвер недоступен", "invalid-reply": "Ответ не прошёл проверку",
+  truncated: "UDP-ответ усечён · результат неполный"
+};
+function rowsFrom(payload) {
+  return payload.split("\n").filter(line => line.includes("\t")).map(line => {
+    const at = line.indexOf("\t");
+    return [line.slice(0, at), line.slice(at + 1)];
+  });
+}
+function factLine(term, value, note = "") {
+  const line = element("div", "", "tool-fact");
+  line.append(element("strong", term), technicalText("span", value));
+  if (note) line.append(element("small", note));
+  return line;
+}
+function refreshPanels() {
+  for (const panel of document.querySelectorAll("[data-result-for]")) paintJob(panel.dataset.resultFor, panel);
+}
+async function requestJob(owner, fields) {
+  if (jobStarting || jobTask) return;
+  jobStarting = true;
+  toolResults[owner] = {state: "queued", rows: []};
+  refreshPanels();
+  try {
+    const response = await api("job", fields.join("\t"));
+    jobTask = {owner, id: response.id};
+    toolResults[owner].state = response.state;
+  } catch (error) {
+    const hint = error.status === 503 ? "offline" : error.status === 409 ? "rate-limit" : "invalid-task";
+    toolResults[owner] = {state: "done", rows: [["error", hint]]};
+  } finally {
+    jobStarting = false;
+    refreshPanels();
+  }
+}
+function acceptPage(rows) {
+  const meta = Object.fromEntries(rows);
+  if (meta.error) return;
+  if (pageState.time !== meta.snapshot) pageState.facts = [];
+  if (pageState.time === meta.snapshot && pageState.cursor === null) return;
+  pageState.time = meta.snapshot;
+  for (const [key, value] of rows) {
+    if (key !== "fact") continue;
+    try {
+      const row = JSON.parse(value);
+      if (Object.hasOwn(topics, row.kind) && typeof row.entity === "string" && typeof row.detail === "string"
+          && typeof row.time === "string" && typeof row.source === "string" && typeof row.via === "string") {
+        pageState.facts.push(row);
+      }
+    } catch {}
+  }
+  sampleHealth(pageState.facts);
+  pageState.cursor = meta.next ? Number(meta.next) : null;
+  pageState.total = Number(meta.total) || 0;
+  if (tab === "network" && view === "pages") renderNetwork();
+}
+async function syncJob() {
+  if (jobStarting) return;
+  try {
+    const response = await api("job");
+    const switched = toolAvailable !== response.available;
+    toolAvailable = response.available;
+    if (jobTask) {
+      const task = jobTask;
+      const result = response.id !== task.id
+        ? {state: "expired", rows: []} : {state: response.state, rows: rowsFrom(response.rows)};
+      toolResults[task.owner] = result;
+      if (!["queued", "running"].includes(result.state)) {
+        jobTask = null;
+        if (task.owner === "pages" && result.state === "done") acceptPage(result.rows);
+      }
+      refreshPanels();
+    } else if (switched) {
+      refreshPanels();
+      const manual = byId("lab-manual");
+      if (toolAvailable && manual && !manual.contains(document.activeElement)) manual.open = false;
+    }
+  } catch {
+    toolAvailable = false;
+    if (jobTask) {
+      toolResults[jobTask.owner] = {state: "expired", rows: []};
+      jobTask = null;
+      refreshPanels();
+    }
+  }
+}
+function jobPanel(owner) {
+  const panel = element("section", "", "surface tool-results");
+  panel.dataset.resultFor = owner;
+  paintJob(owner, panel);
+  return panel;
+}
+function paintJob(owner, panel) {
+  const result = toolResults[owner];
+  // Do not replace an answer field while a user is typing into it.
+  if (panel.jobResult === result && result?.state === "done") return;
+  panel.jobResult = result;
+  panel.replaceChildren();
+  panel.append(element("h2", owner === "lab" ? "Живой ответ" : "Результат"));
+  if (!result) {
+    const copy = toolAvailable ? "Запустите проверку, чтобы получить фактический ответ." :
+      "Подключите Linux по USB и запустите агент с --tools. Для TCP и DNS нужны отдельные разрешения.";
+    panel.append(element("p", copy, "muted"));
+    return;
+  }
+  if (["queued", "running"].includes(result.state)) {
+    const line = element("p", result.state === "queued" ? "Ожидаем подтверждение агента…" : "Агент выполняет запрос…", "muted");
+    line.setAttribute("role", "status");
+    panel.append(line);
+    if (jobTask?.owner === owner) panel.append(button("Отменить", async () => {
+      try { await api("job/cancel", String(jobTask.id)); await syncJob(); }
+      catch { panel.append(element("p", "Не удалось связаться с ESP.", "notice")); }
+    }));
+    return;
+  }
+  if (result.state !== "done") {
+    panel.append(element("p", result.state === "cancelled" ? "Операция отменена." : "Истёк срок операции или пропала связь.", "notice"));
+    return;
+  }
+  const values = Object.fromEntries(result.rows);
+  if (values.error) {
+    panel.append(element("p", toolError[values.error] || values.error, "notice"));
+    return;
+  }
+  if (owner === "tcp") {
+    const status = {connected: "Соединение установлено", refused: "Узел отклонил соединение",
+      unreachable: "Адрес недостижим", timeout: "Соединение не установлено за 3 с"};
+    panel.append(element("p", status[values.tcp] || "Соединение не установлено: " + values.tcp),
+      factLine("Цель", `[${values.address}]:${values.port}`));
+    if (values.ms) panel.append(factLine("Время установки TCP", values.ms + " ms", "Это время соединения, а не ICMP ping и не время ответа приложения."));
+    const hint = {22: "SSH", 53: "DNS", 80: "HTTP", 443: "HTTPS"}[values.port];
+    panel.append(element("p", hint ? `Номер порта обычно используют для ${hint}. Фактический прикладной протокол не проверялся.`
+      : "Назначение службы неизвестно. Проверялось только TCP-соединение.", "muted"));
+  } else if (owner === "dns") {
+    panel.append(factLine("Имя", values.name), factLine("DNS из настроек Linux", values.resolver));
+    const groups = element("div", "", "dns-results");
+    for (const [type, description] of Object.entries(toolHelp)) {
+      const field = values[type + " status"];
+      if (!field) continue;
+      const [code, elapsed] = field.split(" · ");
+      const group = element("article", "", "tool-fact");
+      group.append(element("strong", type), element("small", (dnsErrors[code] || code) + (elapsed ? " · " + elapsed : "")));
+      for (const [key, value] of result.rows) if (key === type) group.append(technicalText("span", value));
+      group.append(element("small", description));
+      groups.append(group);
+    }
+    panel.append(groups);
+    if (values.limit) panel.append(element("p", "Ответ ограничен размером буфера.", "notice"));
+  } else if (owner === "lab") paintLiveExercise(panel, values, result.rows);
+  else panel.append(element("p", "Страница получена. Данные и источники показаны ниже.", "muted"));
+}
+function renderInspector() {
+  toolHeading("Server Inspector", "Одна проверка TCP к адресу и порту, разрешённым на Linux. GHOST не отправляет данные приложению.");
+  const form = element("form", "", "surface tool-form");
+  const ip = element("input"), port = element("input");
+  ip.placeholder = "192.0.2.10 или 2001:db8::1";
+  port.placeholder = "443";
+  ip.maxLength = 47;
+  port.maxLength = 5;
+  port.inputMode = "numeric";
+  const scope = diagnostics.tcp;
+  ip.value = scope.ip; port.value = scope.port;
+  const fields = element("div", "", "lab-inputs");
+  function field(label, input, key) {
+    const box = element("label", label);
+    box.append(input);
+    input.addEventListener("input", () => { scope[key] = input.value; });
+    fields.append(box);
+  }
+  field("Разрешённый IP", ip, "ip"); field("Порт TCP", port, "port");
+  const permit = element("label", "", "proof");
+  const agree = element("input");
+  agree.type = "checkbox"; agree.required = true; agree.checked = scope.consent;
+  agree.addEventListener("change", () => { scope.consent = agree.checked; });
+  permit.append(agree, element("span", "У меня есть разрешение на проверку этого адреса и порта."));
+  const action = element("button", "Проверить TCP", "primary");
+  for (const input of [ip, port]) input.addEventListener("input", () => { scope.consent = false; agree.checked = false; });
+  ip.required = port.required = true;
+  port.pattern = "[0-9]{1,5}";
+  form.append(fields, permit, action);
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    if (agree.checked) requestJob("tcp", ["tcp", ip.value.trim(), port.value.trim()]);
+  });
+  network.append(form, jobPanel("tcp"));
+}
+function renderDnsExplorer() {
+  toolHeading("DNS Explorer", "Запросите A, AAAA, CNAME, MX, TXT и NS для одного введённого имени. Используется DNS из /etc/resolv.conf на Linux.");
+  const form = element("form", "", "surface tool-form");
+  const name = element("input");
+  const label = element("label", "Полное доменное имя");
+  name.required = true; name.maxLength = 230; name.placeholder = "example.org";
+  name.value = diagnostics.dns.name;
+  name.addEventListener("input", () => { diagnostics.dns.name = name.value; });
+  label.append(name);
+  form.append(label, element("button", "Запросить DNS", "primary"));
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    if (name.value && new TextEncoder().encode(name.value.trim()).length <= 230)
+      requestJob("dns", ["dns", name.value.trim()]);
+  });
+  network.append(form, jobPanel("dns"));
+}
+function renderRoutes() {
+  toolHeading("Маршрутизация", "Как Linux выбирает интерфейс и следующий шлюз. Запись маршрута не подтверждает доступность назначения.");
+  staleNotice();
+  const panel = element("section", "", "surface route-list");
+  const routes = model.raw.filter(row => row.kind === "route" && row.confidence === "confirmed");
+  if (!routes.length) panel.append(element("p", "Подтверждённых маршрутов в снимке нет.", "muted"));
+  for (const route of routes) {
+    const data = fields(route);
+    const item = element("article", "", "detail-section");
+    item.append(technicalText("h2", route.entity),
+      element("p", [route.via ? "Интерфейс " + route.via : "", data.gateway && data.gateway !== "—" ? "Шлюз " + data.gateway : "Прямой маршрут или маршрут без указанного шлюза"].filter(Boolean).join(" · ")),
+      element("small", evidence(route)));
+    panel.append(item);
+  }
+  const unknown = model.raw.filter(row => row.kind === "route" && row.confidence === "unknown");
+  for (const row of unknown) panel.append(element("p", reasons(row), "notice"));
+  network.append(panel);
+  if (status?.updated) network.append(button("Добавочные записи Linux", () => networkView("pages")));
+}
+const pageState = {time: null, cursor: 0, total: 0, facts: []};
+function renderPages() {
+  toolHeading("Дополнительные записи Linux", "Агент отдаёт исходный снимок по пять записей. Смена снимка не меняет уже показанную страницу.");
+  const time = pageState.time || status?.updated;
+  if (time) {
+    network.append(element("p", pageState.total ? `Получено ${pageState.facts.length} записей из ${pageState.total}` : "Запросите первую страницу.", "muted"));
+    if (pageState.cursor !== null)
+      network.append(button("Загрузить следующую страницу", () => requestJob("pages", ["page", time, String(pageState.cursor)]), "primary"));
+    network.append(button("Начать с последнего снимка", () => {
+      pageState.time = null; pageState.cursor = 0; pageState.total = 0; pageState.facts = [];
+      delete toolResults.pages;
+      renderNetwork();
+    }, "quiet"));
+  }
+  network.append(jobPanel("pages"));
+  if (pageState.facts.length) appendEvidence(network, pageState.facts.slice(-40), "paged-evidence");
+}
+
+let radarReading = null, radarChannel = 0, radarIndex = -1, radarOrder = "signal", radarAccess = "all", radarBusy = false;
+let radarError = "";
+function frequency(channel) { return channel === 14 ? 2484 : 2407 + channel * 5; }
+const privacyLabels = ["Открытая", "WEP", "WPA", "WPA2", "WPA/WPA2"];
+function updateRadar() {
+  if (tab === "network" && view === "radar") renderNetwork();
+}
+async function readRadar(resume = false) {
+  try {
+    radarReading = await api("radar");
+    if (Number.isFinite(radarReading.age_ms)) radarReading.measured = Date.now() - radarReading.age_ms;
+    if (radarReading.state === "running" && (resume || tab === "network" && view === "radar")) setTimeout(readRadar, 1100);
+  } catch { radarError = "ESP не ответила. Данные радара недоступны."; }
+  finally { updateRadar(); }
+}
+async function scanRadar() {
+  if (radarBusy || radarReading?.state === "running") return;
+  radarBusy = true; radarError = ""; radarIndex = -1; updateRadar();
+  try {
+    radarReading = await api("radar", "scan");
+    if (Number.isFinite(radarReading.age_ms)) radarReading.measured = Date.now() - radarReading.age_ms;
+    setTimeout(readRadar, 850);
+  } catch (error) {
+    radarError = error.status === 429 ? "Дождитесь окончания паузы между измерениями."
+      : "Запустить измерение не удалось. Возможна нехватка памяти или потеря связи с ESP.";
+    await readRadar();
+  } finally { radarBusy = false; updateRadar(); }
+}
+function renderRadar() {
+  toolHeading("Wi-Fi Radar", "ESP слушает объявления точек доступа в диапазоне 2,4 ГГц. Linux для этого не нужен.");
+  const running = radarBusy || radarReading?.state === "running";
+  const next = button(running ? "Измерение идёт…" : "Измерить эфир", scanRadar, "primary");
+  next.disabled = running;
+  network.append(next);
+  if (radarError || radarReading?.state === "error") network.append(element("p", radarError || "Измерение не завершилось. Показаны последние доступные результаты.", "notice"));
+  if (!Number.isFinite(radarReading?.age_ms)) {
+    network.append(element("p", "Снимка пока нет. Во время смены каналов Wi-Fi GHOST может кратко замедлиться.", "muted"));
+    if (!radarReading && !radarBusy && !radarError) readRadar();
+    return;
+  }
+  const data = radarReading;
+  const panel = element("section", "", "surface");
+  panel.append(element("h2", `Точек в измерении: ${data.total}`),
+    element("small", "Последнее измерение · " + displayTime(new Date(data.measured).toISOString())));
+  const chart = element("div", "", "channels");
+  chart.setAttribute("aria-label", "Выбор канала Wi-Fi");
+  const peak = Math.max(1, ...data.counts);
+  for (const [index, count] of data.counts.entries()) {
+    const item = button("", () => {
+      radarChannel = radarChannel === index + 1 ? 0 : index + 1; radarIndex = -1; updateRadar();
+    }, "channel");
+    item.setAttribute("aria-label", `Канал ${index + 1}: ${count} точек`);
+    item.setAttribute("aria-pressed", String(radarChannel === index + 1));
+    const bar = element("span", "", "channel-height");
+    bar.style.setProperty("--level", Math.max(4, count / peak * 58) + "px");
+    item.append(element("small", String(count)), bar, element("strong", String(index + 1)));
+    chart.append(item);
+  }
+  panel.append(chart, element("p", "Высота столбца — число точек на канале, а не загрузка эфира. При выборе канала показаны также потенциально перекрывающиеся частоты для ширины около 20–22 МГц.", "muted"));
+  if (radarChannel) {
+    const nearby = data.counts.reduce((sum, count, index) => {
+      const delta = Math.abs(frequency(index + 1) - frequency(radarChannel));
+      return sum + (delta && delta <= 20 ? count : 0);
+    }, 0);
+    panel.append(factLine("Соседние частоты для канала " + radarChannel, String(nearby), "Оценка по центральным частотам, без измерения фактической ширины канала."));
+  }
+  network.append(panel);
+  const list = element("section", "", "surface");
+  const toolbar = element("div", "", "actions");
+  function options(label, values, current, action) {
+    const input = element("select");
+    input.setAttribute("aria-label", label);
+    for (const [key, title] of values) input.add(new Option(title, key));
+    input.value = current;
+    input.addEventListener("change", () => { action(input.value); radarIndex = -1; updateRadar(); });
+    return input;
+  }
+  toolbar.append(options("Сортировка", [["signal", "По сигналу"], ["channel", "По каналу"]], radarOrder, value => { radarOrder = value; }),
+    options("Фильтр защиты", [["all", "Любая защита"], ["secure", "С защитой"], ["open", "Открытые"]], radarAccess, value => { radarAccess = value; }));
+  list.append(element("h2", "Точки доступа"), toolbar);
+  const networks = data.aps.map((ap, i) => ({...ap, i})).filter(ap =>
+    (!radarChannel || Math.abs(frequency(ap.channel) - frequency(radarChannel)) <= 20) &&
+    (radarAccess === "all" || (radarAccess === "open" ? ap.security === 0 : ap.security > 0 && ap.security <= 4)));
+  networks.sort((a, b) => radarOrder === "signal" ? b.rssi - a.rssi : a.channel - b.channel || b.rssi - a.rssi);
+  const listBody = element("ul", "", "device-list");
+  for (const ap of networks) {
+    const item = element("li");
+    const choice = labeledButton("wifi", (ap.ssid || "SSID не объявлен") + ` · ${ap.rssi} dBm`, () => {
+      radarIndex = ap.i; updateRadar();
+    }, "device-row");
+    choice.setAttribute("aria-pressed", String(ap.i === radarIndex));
+    item.append(choice);
+    listBody.append(item);
+  }
+  list.append(listBody);
+  if (!networks.length) list.append(element("p", "Точек по выбранному фильтру нет.", "muted"));
+  if (data.total > data.aps.length) list.append(element("small", "В списке сохранены только 18 сильнейших сигналов. Диаграмма учитывает все точки снимка."));
+  network.append(list);
+  const ap = data.aps[radarIndex];
+  if (ap) {
+    const selected = element("section", "", "surface");
+    selected.id = "radar-selected";
+    selected.append(element("h2", ap.ssid || "SSID не объявлен"), factLine("Частота", frequency(ap.channel) + " MHz · канал " + ap.channel),
+      factLine("Сигнал", ap.rssi + " dBm · " + (ap.rssi >= -58 ? "сильный" : ap.rssi >= -72 ? "средний" : "слабый"),
+        "RSSI показывает мощность принятого сигнала, а не скорость подключения."),
+      factLine("Защита", privacyLabels[ap.security] || "Не определено"));
+    network.append(selected);
+  }
+}
+const healthSeries = new Map();
+let healthDevice = "";
+function sampleHealth(records) {
+  for (const row of records.filter(r => r.kind === "interface" && r.source.endsWith("/statistics"))) {
+    if (!healthSeries.has(row.entity)) healthSeries.set(row.entity, []);
+    const list = healthSeries.get(row.entity);
+    if (!list.some(point => point.time === row.time)) {
+      list.push({time: row.time, values: fields(row)});
+      list.sort((a, b) => a.time.localeCompare(b.time));
+      if (list.length > 35) list.shift();
+    }
+  }
+}
+function renderHealth() {
+  toolHeading("Network Health", "Скорость рассчитана из разницы счётчиков Linux. Физическая скорость канала и скорость интернета — разные величины.");
+  staleNotice();
+  const selector = element("select");
+  selector.setAttribute("aria-label", "Интерфейс для графика");
+  for (const name of healthSeries.keys()) selector.add(new Option(name));
+  if (!healthSeries.has(healthDevice)) healthDevice = selector.value;
+  selector.value = healthDevice;
+  selector.addEventListener("change", () => { healthDevice = selector.value; renderNetwork(); });
+  if (!healthSeries.size) {
+    empty(network, "chip", "Нет счётчиков интерфейсов", "Ожидается снимок от актуального агента Linux. Права root не нужны.");
+  } else {
+    network.append(selector);
+    const list = healthSeries.get(healthDevice);
+    const current = list.at(-1);
+    const values = current.values;
+    const panel = element("section", "", "surface");
+    panel.append(element("h2", "Трафик интерфейса"), element("small", "Источник: sysfs Linux · " + displayTime(current.time)));
+    const chart = svg("svg", {class: "health-chart", viewBox: "0 0 360 125", role: "img", "aria-label": "История приёма и передачи в байтах в секунду"});
+    const plotRows = list.filter(point => Number.isFinite(Date.parse(point.time)));
+    const max = Math.max(1, ...plotRows.flatMap(row => [Number(row.values.rx_Bps) || 0, Number(row.values.tx_Bps) || 0]));
+    const begin = Date.parse(plotRows[0]?.time), span = Date.parse(plotRows.at(-1)?.time) - begin || 1;
+    let measurements = 0;
+    for (const [key, css] of [["rx_Bps", "rx"], ["tx_Bps", "tx"]]) {
+      let path = "", last = false;
+      for (const row of plotRows) {
+        const value = Number(row.values[key]);
+        if (!Number.isFinite(value)) { last = false; continue; }
+        const roundX = 12 + (Date.parse(row.time) - begin) / span * 336;
+        const roundY = 108 - value / max * 95;
+        path += (last ? "L" : "M") + roundX + " " + roundY + " ";
+        chart.append(svg("circle", {cx: roundX, cy: roundY, r: 2, class: css}));
+        last = true; measurements += 1;
+      }
+      chart.append(svg("path", {d: path, class: css}));
+    }
+    if (measurements) panel.append(chart, element("small", `Шкала 0–${max} Б/с · Фиолетовый — приём, зелёный — передача`));
+    else panel.append(element("p", "Скорость станет доступна после двух сопоставимых измерений счётчиков.", "muted"));
+    panel.append(factLine("Приём / передача", `${values.rx_Bps ?? "—"} / ${values.tx_Bps ?? "—"} Б/с`),
+      factLine("Физический линк", values.link_Mbps ? values.link_Mbps + " Мбит/с" : "Не сообщается", "sysfs сообщает номинальную скорость только на поддерживаемых интерфейсах."),
+      factLine("Состояние и несущая", `${values.state} · ${values.carrier}`, "Несущая 1 означает наличие сигнала канала, 0 — отсутствие."),
+      factLine("Всего пакетов RX / TX", `${values.rx_packets ?? "—"} / ${values.tx_packets ?? "—"}`),
+      factLine("Ошибки RX / TX", `${values.rx_errors ?? "—"} / ${values.tx_errors ?? "—"}`),
+      factLine("Отброшено RX / TX", `${values.rx_dropped ?? "—"} / ${values.tx_dropped ?? "—"}`, "Счётчик ядра по этому интерфейсу. Он не измеряет потери в интернете."));
+    network.append(panel);
+  }
+  const changes = [...journal.values()].filter(row => row.via === "log:gateway" || row.via === "log:link").slice(-3);
+  const diagnostics = element("section", "", "surface");
+  diagnostics.append(element("h2", "Задержка и маршрут"));
+  const tcp = toolResults.tcp?.state === "done" ? Object.fromEntries(toolResults.tcp.rows) : {};
+  if (tcp.ms) diagnostics.append(factLine("Последняя установка TCP", `${tcp.ms} ms · [${tcp.address}]:${tcp.port}`));
+  else diagnostics.append(element("p", "Задержка неизвестна. При желании выполните одно разрешённое измерение TCP.", "muted"));
+  diagnostics.append(button("Открыть Server Inspector", () => openTool("tcp")));
+  for (const event of changes) diagnostics.append(element("p", event.entity + " · " + event.detail));
+  if (!changes.length) diagnostics.append(element("small", "В текущей истории нет изменений шлюза."));
+  network.append(diagnostics);
+}
+
+function paintLiveExercise(panel, values, rows) {
+  const protocol = values.protocol;
+  if (protocol !== exerciseKey) {
+    panel.append(element("p", "Показан ответ другого упражнения. Запустите выбранный опыт.", "muted"));
+    return;
+  }
+  const answer = {http: values["X-Ghost-Challenge"], dns: values.TXT, tcp: values.ASCII}[protocol];
+  panel.append(element("p", "Сервис был запущен на " + values.loopback + " и остановлен после получения ответа.", "muted"));
+  for (const [key, value] of rows.filter(([key]) => !["protocol", "loopback", "ASCII"].includes(key))) {
+    const hint = {Header: "12 байт: ID запроса, флаги и счётчики секций.",
+      Question: "К какому имени и типу относится вопрос.", Length: "Первые 2 байта, длина в сетевом порядке.",
+      Payload: "Байты сообщения после поля длины.", ASCII: "Те же байты в текстовом виде.",
+      Status: "Статус HTTP сообщает об успешности запроса.", "Content-Length": "Размер тела ответа в байтах."}[key];
+    panel.append(factLine(key, value, hint));
+  }
+  if (!answer) return;
+  const prompt = {http: "Какое значение передано в X-Ghost-Challenge?", dns: "Какое значение у TXT?",
+    tcp: "Какой текст кодируют байты после длины?"}[protocol];
+  const form = element("form", "", "tool-form live-answer");
+  const input = element("input");
+  input.required = true; input.maxLength = 64;
+  const label = element("label", prompt); label.append(input);
+  const result = element("p", "", "muted"); result.setAttribute("role", "status");
+  form.append(label, element("button", "Проверить ответ", "primary"), result);
+  form.addEventListener("submit", event => {
+    event.preventDefault();
+    if (input.value.trim() !== answer) {
+      result.textContent = "Пока не совпадает. Сверьте поле в полученном ответе.";
+      return;
+    }
+    const progress = new Set((settings.getItem("ghost-lab-progress") || "").split(",").filter(value => value));
+    progress.add(protocol);
+    settings.setItem("ghost-lab-progress", [...progress].join(","));
+    result.textContent = `Ответ совпал с фактическим результатом. Освоено: ${progress.size} из 3.`;
+    if (byId("lab-progress")) byId("lab-progress").textContent = `Освоено: ${progress.size} из 3`;
+  });
+  const hints = details("Подсказка", "live-hint:" + protocol);
+  hints.append(element("p", exercises[protocol].read));
+  panel.append(hints, form);
+}
+
 function renderHome() {
   const intro = heading("Обзор сети", "Посмотрите, что Linux знает о доступной части сети.", "home-head");
-  intro.append(labeledButton("arrow", "Исследовать сеть", () => { mode = "devices"; selectTab("network"); },
-    "primary hero-action"));
+  const quick = element("div", "", "actions");
+  quick.append(labeledButton("arrow", "Исследовать сеть", () => { mode = "devices"; selectTab("network"); },
+    "primary hero-action"), button("Все инструменты", () => byId("tools-directory").scrollIntoView({block: "start"})));
+  intro.append(quick);
   network.append(intro);
   const layout = element("div", "", "home-layout");
   const overview = element("section", "", "surface home-facts");
@@ -420,19 +947,13 @@ function renderHome() {
     connection("Агент Linux", "terminal", agentUp, agentText));
   if (status?.updated) link.append(element("p", "Снимок · " + displayTime(status.updated), "connection-note"));
   if (status?.updated && !agentUp) link.append(element("p", "Сведения сохранены в последнем снимке.", "connection-note"));
-  const shortcuts = element("section", "", "surface shortcut-list");
-  const actions = [
-    ["chat", "Чат в локальной сети", () => selectTab("chat")],
-    ["lab", "Учебные упражнения", () => selectTab("lab")]
-  ];
-  for (const [glyph, label, action] of actions) {
-    const control = labeledButton(glyph, label, action);
-    control.append(icon("chevron"));
-    shortcuts.append(control);
-  }
-  sidebar.append(link, shortcuts);
+  sidebar.append(link);
   layout.append(overview, sidebar);
-  network.append(layout);
+  network.append(layout, homeTools());
+}
+function knownName(device) {
+  const local = device.facts.find(r => r.source === "/etc/hosts" && fields(r).name);
+  return local ? fields(local).name : "";
 }
 function deviceBrief(device) {
   if (device.type === "interface") return "Интерфейс и настройки локальной машины";
@@ -472,7 +993,9 @@ function renderDevices() {
     const item = element("li");
     const control = button("", () => investigate(device.id), "device-row");
     const copy = element("span", "", "device-copy");
-    copy.append(technicalText("strong", device.label), element("span", deviceBrief(device)));
+    const alias = knownName(device);
+    if (alias) copy.append(element("strong", alias));
+    copy.append(technicalText(alias ? "span" : "strong", device.label), element("span", deviceBrief(device)));
     control.append(icon(device.type === "interface" ? "chip" : device.type === "segment" ? "layers" : "network"),
       copy, icon("chevron"));
     item.append(control);
@@ -500,7 +1023,8 @@ function renderMap() {
   const diagram = svg("svg", {class: "map", role: "group", "aria-label": "Карта сети"});
   const coordinates = new Map();
   const linked = new Set(model.links.map(link => link.child));
-  let y = 52;
+  const hostPoint = {x: 105, y: 29};
+  let y = 109;
   for (const node of graphNodes.filter(n => n.type === "interface")) {
     const children = graphNodes.filter(n => n.type !== "interface" && n.via === node.via && linked.has(n.id));
     const top = y;
@@ -516,6 +1040,10 @@ function renderMap() {
     y += 68;
   }
   const width = 432, height = Math.max(175, y);
+  for (const node of graphNodes.filter(item => item.type === "interface")) {
+    const dest = coordinates.get(node.id);
+    diagram.append(svg("line", {x1: hostPoint.x, y1: hostPoint.y, x2: dest.x, y2: dest.y, class: "host-link"}));
+  }
   diagram.style.setProperty("--map-ratio", width + " / " + Math.min(height, 500));
   const fit = () => ({x: 0, y: 0, w: width, h: height});
   if (!mapView || mapView.base !== height) mapView = {...fit(), base: height};
@@ -547,9 +1075,27 @@ function renderMap() {
     diagram.append(svg("line", {x1: left.x, y1: left.y, x2: right.x, y2: right.y,
       class: link.confirmed ? "map-link" : "map-link inferred"}));
   }
+  const host = svg("g", {class: "map-host"});
+  const hostLabel = svg("text", {x: hostPoint.x, y: hostPoint.y + 5, "text-anchor": "middle"});
+  hostLabel.textContent = "Компьютер Linux";
+  host.append(svg("rect", {x: hostPoint.x - 86, y: hostPoint.y - 20, width: 172, height: 40, rx: 8}), hostLabel);
+  diagram.append(host);
   const pick = element("select");
   pick.setAttribute("aria-label", "Узел на карте");
-  pick.add(new Option("Выбрать узел", ""));
+  const search = element("input");
+  search.placeholder = "Поиск по IP или имени";
+  search.setAttribute("aria-label", "Поиск узла карты");
+  const chooser = element("div", "", "actions map-search");
+  chooser.append(search, pick);
+  function filterNodes() {
+    const term = search.value.trim().toLowerCase();
+    pick.replaceChildren(new Option("Выбрать узел", ""));
+    for (const item of graphNodes) if ((item.label + " " + knownName(item)).toLowerCase().includes(term))
+      pick.add(new Option(`${item.label} · ${deviceName(item)}`, item.id));
+    if ([...pick.options].some(option => option.value === selectedDevice)) pick.value = selectedDevice;
+  }
+  search.addEventListener("input", filterNodes);
+  filterNodes();
   const inspection = element("div", "", "map-selection");
   inspection.setAttribute("aria-live", "polite");
   const marks = new Map();
@@ -570,13 +1116,16 @@ function renderMap() {
     const {x, y} = coordinates.get(device.id);
     const label = device.label.length > 15
       ? device.label.slice(0, 8) + "…" + device.label.slice(-5) : device.label;
-    pick.add(new Option(`${device.label} · ${deviceName(device)}`, device.id));
+
     const mark = svg("g", {class: "map-node", role: "button", tabindex: "0", "aria-label": device.label + " · " + deviceName(device)});
     const title = svg("title");
     title.textContent = device.label;
-    const line = svg("text", {x, y: y + 5, "text-anchor": "middle"});
+    const line = svg("text", {x: x + 7, y: y + 5, "text-anchor": "middle"});
+    const marker = device.type === "interface" ? "chip" : device.type === "segment" ? "layers"
+      : device.roles.some(role => role.record.kind === "route") ? "arrow" : "network";
+    const glyph = svg("use", {href: "#i-" + marker, x: x - 76, y: y - 7, width: 14, height: 14, class: "map-icon"});
     line.textContent = label;
-    mark.append(title, svg("rect", {x: x - 86, y: y - 24, width: 172, height: 48, rx: 7}), line);
+    mark.append(title, svg("rect", {x: x - 86, y: y - 24, width: 172, height: 48, rx: 7}), glyph, line);
     const choose = () => { selectedDevice = device.id; updateSelection(); };
     mark.addEventListener("click", choose);
     mark.addEventListener("keydown", event => {
@@ -610,7 +1159,7 @@ function renderMap() {
   updateSelection();
   const mapFrame = element("div", "", "map-frame");
   mapFrame.append(diagram);
-  panel.append(toolbar, mapFrame, pick, inspection,
+  panel.append(toolbar, chooser, mapFrame, inspection,
     element("p", "Линии описывают записи Linux. Физические соединения и текущая доступность узлов остаются неизвестны.", "muted"));
   network.append(panel);
 }
@@ -620,10 +1169,13 @@ function renderInvestigation() {
     () => networkView(""), "quiet back"));
   if (!device) return empty(network, "info", "Узел больше не показан",
     "В последнем снимке нет этой записи. Это не означает, что устройство отключилось.");
-  const title = heading(device.label, deviceName(device));
+  const title = heading(knownName(device) || device.label, deviceName(device));
   const addressTitle = title.querySelector("h1");
-  addressTitle.className = "technical-heading";
-  fillTechnical(addressTitle, device.label);
+  if (knownName(device)) title.append(factLine("Адрес", device.label, "Имя задано локально в /etc/hosts."));
+  else {
+    addressTitle.className = "technical-heading";
+    fillTechnical(addressTitle, device.label);
+  }
   network.append(title);
   const layout = element("div", "", "detail-layout");
   const base = element("section", "", "surface");
@@ -638,6 +1190,10 @@ function renderInvestigation() {
   for (const info of device.roles) role.append(element("p", info.title), element("small", info.limit));
   const facts = section("Что подтверждено", deviceBrief(device) + ".");
   const known = device.facts.filter(fact => fact.confidence === "confirmed");
+  const mac = device.facts.find(recordedMac);
+  const vendor = device.facts.find(row => row.kind === "vendor" && row.confidence === "inferred");
+  if (mac) facts.append(factLine("MAC в кэше", fields(mac).MAC));
+  if (vendor) facts.append(factLine("Возможный производитель", vendor.detail, "Сопоставление префикса в локальной базе OUI."));
   if (known.length) facts.append(element("small", evidence(known[0])));
   else facts.append(element("small", "К этой карточке приложены только выводы по записям."));
   section("Что неизвестно", device.type === "peer"
@@ -941,7 +1497,20 @@ function renderLab() {
   explanation.append(element("p", task.explanation),
     element("p", "При несовпадении проверьте порт и извлечённое значение. После перезапуска сервиса ответ меняется.", "muted"));
   panel.append(steps, explanation);
-  layout.append(menu, panel);
+  const content = element("div", "", "lab-job");
+  const start = element("section", "", "surface");
+  const progress = (settings.getItem("ghost-lab-progress") || "").split(",").filter(value => value).length;
+  const progressLabel = element("small", `Освоено: ${progress} из 3`);
+  progressLabel.id = "lab-progress";
+  start.append(element("h2", task.title), element("p", task.goal), element("p", task.why, "muted"),
+    progressLabel,
+    button("Новое задание", () => requestJob("lab", ["lab", exerciseKey]), "primary"));
+  const manual = details("Запуск вручную из терминала", "manual:" + exerciseKey);
+  manual.id = "lab-manual";
+  manual.open = !toolAvailable;
+  manual.append(panel);
+  content.append(start, jobPanel("lab"), manual);
+  layout.append(menu, content);
   network.append(layout);
 }
 function renderSettings() {
@@ -980,6 +1549,10 @@ function renderNetwork() {
   if (tab === "home") return renderHome();
   if (tab === "lab") return renderLab();
   if (tab === "settings") return renderSettings();
+  network.dataset.wide = String(tab === "network" && mode === "map" && !view);
+  const instrument = {radar: renderRadar, tcp: renderInspector, dns: renderDnsExplorer, routes: renderRoutes,
+    health: renderHealth, pages: renderPages}[view];
+  if (instrument && tab === "network") return instrument();
   if (view === "device") {
     renderInvestigation();
     if (restoreDraft && byId("hypothesis-text")) {
@@ -1017,6 +1590,7 @@ function renderNetwork() {
   if (model.partial) network.append(element("p", "Снимок частичный. Часть записей не поместилась в буфер ESP.", "notice"));
   ({devices: renderDevices, map: renderMap, history: renderJournal})[mode]();
   if (mode === "devices" && model.raw.length) {
+    if (model.partial) network.append(button("Добавочные записи Linux", () => networkView("pages")));
     const panel = element("section", "", "surface");
     const unknown = model.raw.filter(r => r.confidence === "unknown");
     if (unknown.length) {
@@ -1034,6 +1608,7 @@ async function refreshStatus() {
     if (!status || next.rows !== status.rows) {
       const rows = parseRows(next.rows);
       model = makeModel(rows);
+      sampleHealth(rows);
       for (const row of rows.filter(r => noteRow(r) && r.via.startsWith("log:"))) {
         journal.set(JSON.stringify([row.time, row.source, row.entity, row.detail]), row);
         while (journal.size > 40) journal.delete(journal.keys().next().value);
@@ -1049,7 +1624,8 @@ async function refreshStatus() {
   stateLabel.textContent = reachable ? "ESP подключена" : "ESP недоступна";
   stateLabel.dataset.online = String(reachable);
   const state = JSON.stringify([reachable, status?.agent, status?.updated, status?.rows]);
-  if (state !== lastRendered && !["chat", "lab"].includes(tab)) renderNetwork();
+  if (state !== lastRendered && !["chat", "lab"].includes(tab) &&
+      !["radar", "tcp", "dns", "pages"].includes(view)) renderNetwork();
   lastRendered = state;
 }
 function conversationOf(message) {
@@ -1073,21 +1649,77 @@ function countUnread(messages, id) {
 }
 const sendTime = new Intl.DateTimeFormat("ru", {hour: "2-digit", minute: "2-digit"});
 const olderTime = new Intl.DateTimeFormat("ru", {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"});
-function bubble(message, isGroup) {
+function renderReplyDraft() {
+  byId("compose-reply")?.remove();
+  if (!replyDraft) return;
+  const line = element("div", "", "compose-reply");
+  line.id = "compose-reply";
+  line.append(element("p", "Ответ для " + replyDraft.nick + " · " + replyDraft.body),
+    button("Отмена", () => { replyDraft = null; renderReplyDraft(); }, "quiet"));
+  byId("send").prepend(line);
+}
+async function copyMessage(body, node, notice) {
+  try {
+    if (window.isSecureContext && navigator.clipboard) await navigator.clipboard.writeText(body);
+    else {
+      const field = element("textarea", "", "clipboard-stage");
+      field.value = body;
+      document.body.append(field);
+      field.select();
+      let copied;
+      try { copied = document.execCommand("copy"); } finally { field.remove(); }
+      if (!copied) throw Error();
+    }
+    notice.textContent = "Скопировано";
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    notice.textContent = "Текст выделен. Используйте команду копирования браузера.";
+  }
+}
+function bubble(message, isGroup, threadMessages) {
   const own = message.from === chat.self;
   const base = element("article", "", "bubble" + (own ? " own" : ""));
   if (isGroup && !own) base.append(element("strong", message.nick));
-  base.append(element("p", message.body));
+  if (message.reply_to) {
+    const parent = threadMessages.find(item => item.id === message.reply_to);
+    base.append(element("blockquote", parent ? parent.nick + " · " + parent.body : "Сообщение вышло из краткой истории.", "reply-quote"));
+  }
+  const body = element("p", message.body);
+  base.append(body);
+  const footer = element("div", "", "bubble-footer");
+  const actions = element("div", "", "actions message-actions");
+  actions.hidden = true;
+  const notice = element("small");
+  notice.setAttribute("role", "status");
+  const menu = button("⋯", () => {
+    actions.hidden = !actions.hidden;
+    menu.setAttribute("aria-expanded", String(!actions.hidden));
+  }, "quiet message-more");
+  menu.setAttribute("aria-label", "Действия с сообщением");
+  menu.setAttribute("aria-expanded", "false");
+  actions.append(button("Ответить", () => {
+    replyDraft = message;
+    renderReplyDraft();
+    actions.hidden = true;
+    menu.setAttribute("aria-expanded", "false");
+    byId("message").focus();
+  }, "quiet"), button("Копировать", () => copyMessage(message.body, body, notice), "quiet"), notice);
+  footer.append(menu);
   const when = times.get(message.id);
-  if (when === undefined) base.append(element("span", "Время неизвестно", "no-clock"));
+  if (when === undefined) footer.append(element("span", "Время неизвестно", "no-clock"));
   else {
     const date = new Date(when);
     const fmt = date.toDateString() === new Date().toDateString() ? sendTime : olderTime;
     const displayed = element("time", fmt.format(date));
     displayed.dateTime = date.toISOString();
     displayed.title = "По часам этого устройства";
-    base.append(displayed);
+    footer.append(displayed);
   }
+  base.append(footer, actions);
   return base;
 }
 function renderChat() {
@@ -1161,13 +1793,14 @@ function renderChat() {
   byId("send").querySelector("button").disabled = !chatReachable || chatSending;
   const key = prefix + messages.map(m => m.id).join(",");
   if (key !== lastMessagesKey) {
-    log.replaceChildren(...messages.map(m => bubble(m, thread === 0)));
+    log.replaceChildren(...messages.map(m => bubble(m, thread === 0, messages)));
     if (!messages.length) log.append(element("p", "Начните разговор первым сообщением.", "chat-empty"));
     log.scrollTop = !sameThread || atEnd ? log.scrollHeight : previous;
     lastMessagesKey = key;
   }
 }
 function openThread(id) {
+  if (thread !== id) { replyDraft = null; renderReplyDraft(); }
   thread = id;
   byId("message").value = id === null ? "" : (chatDrafts.get(id) || "");
   byId("send-error").textContent = "";
@@ -1267,13 +1900,16 @@ byId("send").addEventListener("submit", async event => {
   chatSending = true;
   send.disabled = true;
   try {
-    await api("send", target + "\n" + value);
+    if (replyDraft) await api("reply", target + "\n" + replyDraft.id + "\n" + value);
+    else await api("send", target + "\n" + value);
+    if (thread === target) { replyDraft = null; renderReplyDraft(); }
     if (chatDrafts.get(target)?.trim() === value) chatDrafts.delete(target);
     if (thread === target && input.value.trim() === value) input.value = "";
     byId("send-error").textContent = "";
     await refreshChat();
   } catch (error) {
-    byId("send-error").textContent = chatError(error);
+    byId("send-error").textContent = error.status === 404 && replyDraft
+      ? "Исходное сообщение вышло из истории или сессия собеседника недоступна." : chatError(error);
   } finally {
     chatSending = false;
     send.disabled = !chatReachable;
@@ -1309,3 +1945,8 @@ async function poll() {
   setTimeout(poll, 3500);
 }
 poll();
+async function pollTools() {
+  if (jobTask || tab === "lab" || (tab === "network" && ["tcp", "dns", "pages"].includes(view))) await syncJob();
+  setTimeout(pollTools, jobTask ? 650 : 1900);
+}
+pollTools();

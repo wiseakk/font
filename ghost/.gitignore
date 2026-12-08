@@ -7,3 +7,4 @@ __pycache__/
 .pio-core/
 firmware/data/Reaver-Regular.otf
 firmware/data/ap.key*
+.local/

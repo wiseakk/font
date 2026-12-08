@@ -86,6 +86,7 @@ class Wire {
 public:
     using Reply = void (*)(const char*);
     using Configure = bool (*)(const char*);
+    using Extension = bool (*)(size_t, char**, uint32_t, Reply);
 
     const Snapshot& snapshot() const { return slots[active]; }
     bool online(uint32_t now) const { return received && uint32_t(now - updated) < LeaseMs; }
@@ -95,13 +96,13 @@ public:
         if (transferring && uint32_t(now - started) >= TransferMs) transferring = false;
     }
 
-    void feed(char c, uint32_t now, Reply reply, Configure configure = nullptr) {
+    void feed(char c, uint32_t now, Reply reply, Configure configure = nullptr, Extension extension = nullptr) {
         expire(now);
         if (c == '\n') {
             if (overflow) reject(reply, "line-limit");
             else if (length) {
                 line[length] = 0;
-                process(now, reply, configure);
+                process(now, reply, configure, extension);
             }
             length = 0;
             overflow = false;
@@ -138,7 +139,7 @@ private:
         reply(result);
     }
 
-    void process(uint32_t now, Reply reply, Configure configure) {
+    void process(uint32_t now, Reply reply, Configure configure, Extension extension) {
         if (!utf8(line, true)) return reject(reply, "encoding");
         const uint32_t nextCrc = line[0] == 'R' ? crc32(crc32(checksum, line, length), "\n", 1) : 0;
         char* f[8];
@@ -159,6 +160,7 @@ private:
             if (!configure(f[1])) return reject(reply, "ap-key");
             return reply("K\tOK");
         }
+        if (!transferring && extension && extension(count, f, now, reply)) return;
         Snapshot& next = slots[active ^ 1];
         if (!strcmp(f[0], "B") && count == 4 && number(f[1], id) && id &&
             timestamp(f[2]) && number(f[3], value) && value <= 128) {
