@@ -1,0 +1,107 @@
+"use strict";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawn } = require("node:child_process");
+const readline = require("node:readline");
+const { chromium } = require(process.env.GHOST_PLAYWRIGHT || "playwright");
+
+async function main() {
+  const process = spawn("python3", [path.join(__dirname, "web_fixture.py")], {stdio: ["ignore", "pipe", "inherit"]});
+  let browser;
+  try {
+    const lines = readline.createInterface({input: process.stdout})[Symbol.asyncIterator]();
+    const base = (await lines.next()).value;
+    assert.match(base, /^http:\/\/127\.0\.0\.1:\d+\/$/);
+    const forbidden = [], errors = [];
+    const screenshotDir = globalThis.process.env.GHOST_SCREENSHOTS;
+    if (screenshotDir) fs.mkdirSync(screenshotDir, {recursive: true});
+    browser = await chromium.launch({executablePath: globalThis.process.env.GHOST_BROWSER});
+    for (const [width, height] of [[360, 740], [390, 844], [1920, 1080]]) {
+      const context = await browser.newContext({viewport: {width, height}, isMobile: width < 500,
+        hasTouch: width < 500, reducedMotion: "reduce", deviceScaleFactor: 1});
+      const page = await context.newPage();
+      page.setDefaultTimeout(15000);
+      page.on("pageerror", error => errors.push(error.message));
+      await page.route("**/*", route => {
+        if (!route.request().url().startsWith(base)) {
+          forbidden.push(route.request().url());
+          return route.abort();
+        }
+        return route.continue();
+      });
+      async function shot(name) {
+        const noOverflow = await page.evaluate(() => {
+          const main = document.querySelector("#workspace");
+          return document.documentElement.scrollWidth <= innerWidth && main.scrollWidth <= main.clientWidth + 2;
+        });
+        assert.ok(noOverflow, name);
+        if (!screenshotDir) return;
+        await page.evaluate(async () => { await document.fonts.ready; });
+        await page.screenshot({path: path.join(screenshotDir, `${width}x${height}-${name}.png`), animations: "disabled"});
+      }
+      const nav = name => page.getByRole("navigation").getByRole("button", {name, exact: true}).click();
+      await page.goto(base);
+      await page.getByRole("button", {name: "Анализировать сеть", exact: true}).click();
+      await page.getByText("Отчёт обновлён.", {exact: true}).waitFor();
+      await page.getByText("Что требует сверки", {exact: true}).waitFor();
+      await shot("report");
+      await nav("Карта");
+      await page.getByRole("group", {name: "Карта инфраструктуры"}).waitFor();
+      assert.ok(await page.locator("line.computed_subnet").count());
+      assert.ok(await page.locator("line.declared_physical").count());
+      await shot("topology");
+      await page.getByLabel("Поиск по IP, MAC или имени").fill("Принтер");
+      await page.getByRole("button", {name: "Принтер A", exact: true}).click();
+      await page.getByRole("heading", {name: "Принтер A", exact: true}).waitFor();
+      await page.getByRole("button", {name: "Показать доказательства", exact: true}).first().click();
+      await page.getByRole("dialog").getByText("Объявление службы", {exact: true}).waitFor();
+      await page.getByRole("button", {name: "Закрыть", exact: true}).click();
+      await page.getByRole("button", {name: "+", exact: true}).click();
+      await nav("Данные");
+      await page.getByLabel("Название снимка").fill("Контрольный образец");
+      await page.getByRole("button", {name: "Сохранить текущий", exact: true}).click();
+      await page.getByText("Снимок сохранён локально.", {exact: true}).waitFor();
+      const saved = page.getByLabel("Сохранённый снимок");
+      await saved.selectOption({index: 1});
+      await page.getByRole("button", {name: "Сравнить с текущим", exact: true}).click();
+      await page.getByText("Набор источников совпадает.", {exact: true}).waitFor();
+      await page.locator("#workspace").evaluate(main => { main.scrollTop = 0; });
+      await shot("data");
+      await page.getByLabel("Отчёт CSV или JSON").setInputFiles({
+        name: "new.csv", mimeType: "text/csv",
+        buffer: Buffer.from("kind,scope,observed_at,ip,role\ninventory,if:test0,2026-01-01T10:00:00Z,192.0.2.90,server\n")
+      });
+      await page.getByRole("button", {name: "Импортировать", exact: true}).click();
+      await page.getByText(/Добавлено записей/).waitFor();
+      await nav("Аналитик");
+      await page.getByRole("button", {name: "Найти модели", exact: true}).click();
+      await page.getByText("Доступны локальные модели GGUF.", {exact: true}).waitFor();
+      await page.getByLabel("Модель Ollama").selectOption("fixture:local");
+      await page.getByLabel("Вопрос о сети").fill("Что известно о маршрутизации?");
+      await page.getByRole("button", {name: "Спросить", exact: true}).click();
+      await page.getByRole("heading", {name: "Ответ локальной модели", exact: true}).waitFor();
+      await page.getByRole("button", {name: "Показать доказательства", exact: true}).first().click();
+      await page.getByRole("dialog").waitFor();
+      await page.getByRole("button", {name: "Закрыть", exact: true}).click();
+      await shot("analyst");
+      await page.getByLabel("Вопрос о сети").fill("Проверка отмены");
+      await page.getByRole("button", {name: "Спросить", exact: true}).click();
+      await page.getByRole("button", {name: "Отменить", exact: true}).click();
+      await page.getByText("Генерация остановлена.", {exact: true}).waitFor();
+      await page.getByLabel("Модель Ollama").selectOption("");
+      await page.getByLabel("Вопрос о сети").fill("Сколько учтено узлов?");
+      await page.getByRole("button", {name: "Спросить", exact: true}).click();
+      await page.getByText(/В выборке учтено \d+ узлов/).waitFor();
+      await context.close();
+    }
+    assert.deepEqual(errors, []);
+    assert.deepEqual(forbidden, []);
+    console.log("Chromium: анализ, карта, импорт, сравнение, доказательства, отмена и ответы без модели в 360×740, 390×844 и 1920×1080.");
+  } finally {
+    if (browser) await browser.close();
+    process.kill("SIGINT");
+    await new Promise(resolve => { if (process.exitCode !== null) resolve(); else process.once("exit", resolve); });
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });

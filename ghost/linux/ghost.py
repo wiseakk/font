@@ -90,6 +90,46 @@ def mdns_service_keys(scopes):
                 yield name, scope.get('ifname') or ''
 
 
+def mdns_endpoints(scopes):
+    """Join cached SRV and A/AAAA only within one mDNS interface scope."""
+    for cache_scope in scopes:
+        if not isinstance(cache_scope, dict) or cache_scope.get('protocol') != 'mdns':
+            continue
+        dev = cache_scope.get('ifname')
+        rows = cache_scope.get('cache')
+        if not isinstance(dev, str) or not dev or not isinstance(rows, list):
+            continue
+        addresses, services = {}, []
+        for record in rows[:2048]:
+            if not isinstance(record, dict) or not isinstance(record.get('rrs'), list):
+                continue
+            for item in record['rrs'][:64]:
+                rr = item.get('rr') if isinstance(item, dict) else None
+                if not isinstance(rr, dict) or not isinstance(rr.get('key'), dict):
+                    continue
+                key = rr['key']
+                name = key.get('name')
+                if not isinstance(name, str) or not name.lower().rstrip('.').endswith('.local'):
+                    continue
+                if key.get('type') in (1, 28, 'A', 'AAAA'):
+                    value = rr.get('address')
+                    try:
+                        parsed = ipaddress.ip_address(bytes(value) if isinstance(value, list) else value)
+                    except (ValueError, TypeError):
+                        continue
+                    addresses.setdefault(name.lower().rstrip('.'), set()).add(str(parsed))
+                elif key.get('type') in (33, 'SRV'):
+                    match = re.search(r'(?:^|\.)(_[a-z0-9-]+\._(?:tcp|udp))\.local\.?$', name, re.I)
+                    host = rr.get('name')
+                    port = rr.get('port')
+                    if (match and isinstance(host, str) and re.fullmatch(r'[\w.-]{1,253}', host)
+                            and type(port) is int and 1 <= port <= 65535):
+                        services.append((match[1].lower(), host, port))
+        for service, host, port in services:
+            for address in sorted(addresses.get(host.lower().rstrip('.'), ())):
+                yield address, dev, service, host, port
+
+
 def collect():
     facts = []
     sources = set()
@@ -238,6 +278,9 @@ def collect():
         sources.add(('advertisement', cache_source))
     for name, dev in sorted(announcements):
         add('advertisement', name, cache_source, 'mDNS DNS-SD PTR in local cache; service availability Unknown', dev)
+    for address, dev, service, host, port in sorted(set(mdns_endpoints(scopes or []))):
+        add('advertisement', address, cache_source,
+            f'service={service} · host={host} · port={port} · cached SRV+A/AAAA', dev)
     if not announcements:
         add('advertisement', 'mDNS DNS-SD', cache_source,
             cache_reason or 'No service PTR records in readable local mDNS cache', confidence='unknown')
@@ -400,6 +443,7 @@ def main():
     setup = parser.add_mutually_exclusive_group()
     setup.add_argument('--generate', action='store_true', help='generate an AP password explicitly')
     setup.add_argument('--ap-key-file', type=Path, help='read AP password from a private file')
+    parser.add_argument('--report', action='append', type=Path, default=[], help='authorized CSV or JSON report')
     parser.add_argument('--tools', action='store_true', help='serve the restricted browser jobs over UART')
     parser.add_argument('--allow-tcp', nargs=2, metavar=('IP', 'PORT'))
     parser.add_argument('--allow-dns', action='store_true')
@@ -427,6 +471,17 @@ def main():
             return 1
         print('Пароль WPA2 сохранён.' if not args.generate else 'GHOST-Local WPA2: ' + key)
         return 0
+    from infrastructure import MAX_IMPORT, analyze, compact_note, import_report
+    inventory = {}
+    try:
+        for path in args.report:
+            with path.open('rb') as file:
+                inventory.update((r['id'], r) for r in import_report(path.name, file.read(MAX_IMPORT + 1)))
+            if len(inventory) > 3000:
+                raise ValueError('Суммарный предел в 3000 административных записей.')
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    args.inventory = list(inventory.values())
     if args.tools:
         if not args.uart or args.once or args.check:
             parser.error('--tools requires --uart and excludes --once and --check')
@@ -455,6 +510,7 @@ def main():
             snapshot = collect()
             snapshot['health'] = health.sample(snapshot['time'])
             snapshot['notes'] = intelligence.update(snapshot)
+            snapshot['notes'].insert(0, compact_note(analyze(snapshot, args.inventory)))
             if args.check:
                 snapshot['facts'].append(diagnose(args.check[0], int(args.check[1])))
             if not args.uart:

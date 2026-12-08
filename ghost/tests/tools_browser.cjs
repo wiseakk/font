@@ -100,6 +100,12 @@ async function main() {
     const phone = await device(390, 844);
     const desktop = await device(1920, 1080);
     for (const page of [phone, desktop]) {
+      await page.getByRole("button", {name: "Анализировать сеть", exact: true}).click();
+      await page.getByText(/^Учтено узлов: /).waitFor();
+      await page.getByRole("button", {name: "Загрузить страницу отчёта"}).click();
+      await page.getByRole("heading", {name: /Узлы в отчёте/}).waitFor();
+      await shot(page, "esp-analysis");
+      await page.locator('.main-nav [data-tab="home"]').click();
       await page.getByRole("button", {name: "Все инструменты", exact: true}).click();
       await shot(page, "tools-home");
       await tool(page, "radar");

@@ -6,6 +6,7 @@ import threading
 import time
 import zlib
 
+from infrastructure import analyze, compact_note, compact_page
 from intelligence import Intelligence
 from net_tools import Health, dns_explore, endpoint, exercise, tcp_check
 from wire import Link
@@ -84,8 +85,10 @@ class Tools:
             return lambda _: [('error', 'dns-not-authorized')]
         elif op == 'lab' and len(args) == 1 and args[0] in ('http', 'dns', 'tcp'):
             action = lambda stop: exercise(args[0], stop)
-        elif op == 'page' and len(args) == 2 and args[1].isascii() and args[1].isdecimal() and len(args[1]) <= 6:
+        elif op in ('page', 'analysis') and len(args) == 2 and args[1].isascii() and args[1].isdecimal() and len(args[1]) <= 6:
             snapshot = snapshots.get(args[0])
+            if op == 'analysis':
+                return lambda _: compact_page(snapshot['infrastructure'], int(args[1])) if snapshot else [('error', 'no-snapshot')]
             return lambda _: page(snapshot, int(args[1]))
         else:
             return lambda _: [('error', 'invalid-task')]
@@ -120,7 +123,9 @@ def serve(args, collect, shutdown=None):
     def snapshot():
         data = collect()
         data['health'] = health.sample(data['time'])
+        data['infrastructure'] = analyze(data, getattr(args, 'inventory', ()))
         data['notes'] = intelligence.update(data)
+        data['notes'].insert(0, compact_note(data['infrastructure']))
         return data
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:

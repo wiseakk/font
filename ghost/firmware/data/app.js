@@ -518,6 +518,7 @@ async function syncJob() {
       if (!["queued", "running"].includes(result.state)) {
         jobTask = null;
         if (task.owner === "pages" && result.state === "done") acceptPage(result.rows);
+        if (task.owner === "analysis" && result.state === "done") acceptAnalysis(result.rows);
       }
       refreshPanels();
     } else if (switched) {
@@ -909,11 +910,94 @@ function paintLiveExercise(panel, values, rows) {
   panel.append(hints, form);
 }
 
+const compactReport = {time: "", nodes: [], cursor: 0, total: 0, loaded: 0};
+const intelRoles = {
+  self: "Свой компьютер", gateway: "Шлюз", server: "Сервер", switch: "Коммутатор",
+  ap: "Точка доступа", workstation: "Рабочая станция", mobile: "Мобильное устройство",
+  printer: "Принтер", unknown: "Роль неизвестна", other: "Другое устройство"
+};
+const intelTrust = {confirmed: "Есть подтверждение", inferred: "Вывод по источникам",
+  declared: "Указано в отчёте", unknown: "Не установлено"};
+let intelSummary = null;
+function acceptAnalysis(rows) {
+  const values = Object.fromEntries(rows);
+  if (!values.snapshot || values.error) return;
+  if (compactReport.time !== values.snapshot) Object.assign(compactReport, {nodes: [], loaded: 0});
+  compactReport.time = values.snapshot;
+  for (const [key, content] of rows) {
+    if (key !== "node") continue;
+    try {
+      const row = JSON.parse(content);
+      if (typeof row.label === "string" && Object.hasOwn(intelRoles, row.role)) {
+        compactReport.loaded += 1;
+        compactReport.nodes.push(row);
+      }
+    } catch {}
+  }
+  compactReport.total = Number(values.total) || 0;
+  compactReport.nodes = compactReport.nodes.slice(-40);
+  compactReport.cursor = values.next ? Number(values.next) : null;
+  if (view === "analysis" && tab === "network") renderNetwork();
+}
+function renderAnalysis() {
+  toolHeading("Анализ выборки", "Отчёт собран из последних наблюдений Linux. Радио ESP и инструменты диагностики здесь не запускаются.");
+  staleNotice();
+  if (!intelSummary) {
+    empty(network, "network", "Нет аналитической сводки", "Подключите USB и запустите агент GHOST 5.0. Для постраничного отчёта добавьте --tools.");
+    return;
+  }
+  const main = element("section", "", "surface");
+  main.append(element("h2", `Учтено узлов: ${intelSummary.known}`),
+    element("p", `Не отнесены к отдельным узлам: ${intelSummary.unresolved}. Записи кэша: ${intelSummary.neighbors}. Наблюдения DHCP: ${intelSummary.leases}.`),
+    element("p", "Количество относится к этой выборке. Доступность узлов и полный состав сети по нему не установлены.", "muted"));
+  if (intelSummary.gateways?.length) main.append(factLine("Настроенный шлюз", intelSummary.gateways[0]));
+  main.append(element("h3", "Роли учтённых узлов"));
+  for (const [role, count] of Object.entries(intelSummary.roles || {})) {
+    if (Object.hasOwn(intelRoles, role)) main.append(factLine(intelRoles[role], String(count)));
+  }
+  main.append(element("small", `Роль неизвестна в ${intelSummary.unknown} записях выборки · расхождений: ${intelSummary.conflicts}`));
+  network.append(main);
+  const links = element("div", "", "actions");
+  links.append(button("Карта наблюдений ESP", () => { view = ""; mode = "map"; renderNetwork(); }));
+  if (status?.updated && compactReport.cursor !== null)
+    links.append(button("Загрузить страницу отчёта", () => requestJob("analysis",
+      ["analysis", compactReport.time || status.updated, String(compactReport.cursor)]), "primary"));
+  if (compactReport.time && compactReport.time !== status?.updated)
+    links.append(button("Начать со свежей сводки", () => {
+      Object.assign(compactReport, {time: "", nodes: [], cursor: 0, total: 0, loaded: 0});
+      delete toolResults.analysis; renderNetwork();
+    }));
+  network.append(links, jobPanel("analysis"));
+  if (compactReport.nodes.length) {
+    const records = element("section", "", "surface");
+    records.append(element("h2", `Узлы в отчёте · ${compactReport.loaded}/${compactReport.total}`));
+    if (compactReport.loaded > compactReport.nodes.length) {
+      records.append(element("p", "Показаны последние 40 загруженных записей.", "muted"));
+    }
+    for (const node of compactReport.nodes) {
+      const line = factLine(node.label || node.id, node.address || node.id,
+        `${intelRoles[node.role]} · ${intelTrust[node.confidence] || "Неизвестно"}`);
+      const proof = details("Основание");
+      proof.append(element("p", [node.ref, node.source, node.time].filter(Boolean).join(" · "), "technical"));
+      line.append(proof);
+      records.append(line);
+    }
+    network.append(records);
+  }
+  const ai = element("section", "", "surface");
+  ai.append(element("h2", "Аналитик на компьютере"),
+    element("p", "Для полной карты, сравнения и вопросов Ollama запустите интерфейс Linux."),
+    element("code", "python3 linux/analyst.py --ollama", "technical"),
+    element("p", "Откройте на том же компьютере http://127.0.0.1:8765/", "muted"));
+  network.append(ai);
+}
+
 function renderHome() {
   const intro = heading("Обзор сети", "Посмотрите, что Linux знает о доступной части сети.", "home-head");
   const quick = element("div", "", "actions");
-  quick.append(labeledButton("arrow", "Исследовать сеть", () => { mode = "devices"; selectTab("network"); },
-    "primary hero-action"), button("Все инструменты", () => byId("tools-directory").scrollIntoView({block: "start"})));
+  quick.append(labeledButton("arrow", "Анализировать сеть", () => { tab = "network"; networkView("analysis"); },
+    "primary hero-action"), button("Все инструменты", () => byId("tools-directory").scrollIntoView({block: "start"})),
+    button("Исследовать сеть", () => { mode = "devices"; selectTab("network"); }, "quiet"));
   intro.append(quick);
   network.append(intro);
   const layout = element("div", "", "home-layout");
@@ -1551,7 +1635,7 @@ function renderNetwork() {
   if (tab === "settings") return renderSettings();
   network.dataset.wide = String(tab === "network" && mode === "map" && !view);
   const instrument = {radar: renderRadar, tcp: renderInspector, dns: renderDnsExplorer, routes: renderRoutes,
-    health: renderHealth, pages: renderPages}[view];
+    health: renderHealth, pages: renderPages, analysis: renderAnalysis}[view];
   if (instrument && tab === "network") return instrument();
   if (view === "device") {
     renderInvestigation();
@@ -1608,6 +1692,8 @@ async function refreshStatus() {
     if (!status || next.rows !== status.rows) {
       const rows = parseRows(next.rows);
       model = makeModel(rows);
+      const note = rows.find(row => noteRow(row) && row.via === "intel5:overview");
+      try { intelSummary = note ? JSON.parse(note.detail) : null; } catch { intelSummary = null; }
       sampleHealth(rows);
       for (const row of rows.filter(r => noteRow(r) && r.via.startsWith("log:"))) {
         journal.set(JSON.stringify([row.time, row.source, row.entity, row.detail]), row);
@@ -1946,7 +2032,7 @@ async function poll() {
 }
 poll();
 async function pollTools() {
-  if (jobTask || tab === "lab" || (tab === "network" && ["tcp", "dns", "pages"].includes(view))) await syncJob();
+  if (jobTask || tab === "lab" || (tab === "network" && ["tcp", "dns", "pages", "analysis"].includes(view))) await syncJob();
   setTimeout(pollTools, jobTask ? 650 : 1900);
 }
 pollTools();

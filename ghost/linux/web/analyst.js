@@ -1,0 +1,623 @@
+"use strict";
+const out = document.querySelector("#intel");
+const scroll = document.querySelector("#workspace");
+const ROLE = {
+  self: "Собственный компьютер", gateway: "Маршрутизатор или шлюз", switch: "Коммутатор",
+  ap: "Точка доступа", server: "Сервер", workstation: "Рабочая станция", mobile: "Мобильное устройство",
+  printer: "Принтер", other: "Другое устройство", unknown: "Неизвестный узел"
+};
+const PROOF = {confirmed: "Есть подтверждение в источнике", inferred: "Вывод по нескольким признакам",
+  declared: "Заявлено в отчёте", unknown: "Не установлено"};
+const LINK = {configured_route: "Настроенный маршрут", computed_subnet: "Подсеть по префиксу",
+  learned_port: "Коммутатор выучил MAC через порт", lldp: "Соседство по LLDP",
+  declared_physical: "Физический линк из инвентаря"};
+const SOURCE = {self: "Локальный сборщик", self_address: "Адрес Linux", neighbor: "Соседский кэш",
+  gateway: "Маршрут по умолчанию", dhcp: "DHCP", router: "Отчёт маршрутизатора",
+  router_empty: "Пустой отчёт маршрутизатора", switch: "Таблица коммутатора",
+  lldp: "LLDP", inventory: "Инвентарь", peer: "Другая сторона записи", vendor: "Локальный OUI",
+  prefix: "Подсеть по префиксу", local_service: "Сокет Linux", dns: "Настройка DNS",
+  advertisement: "Объявление службы", unavailable: "Недоступный источник"};
+const ICON = {
+  self: "M3 5h18v12H3z M9 21h6m-3-4v4", gateway:"M4 13h16v6H4z M7 16h.1m3 0h.1 M7 13V5m10 8V5",
+  switch:"M3 7h18v10H3z M6 13h2m3 0h2m3 0h2", ap:"M12 19h.1 M8 15a6 6 0 0 1 8 0 M4 11a11 11 0 0 1 16 0",
+  server:"M4 4h16v7H4z M4 13h16v7H4z M7 8h.1m0 8h.1", workstation:"M3 5h18v12H3z M8 21h8m-4-4v4",
+  mobile:"M7 3h10v18H7z M11 17h2", printer:"M6 9V3h12v6 M4 17H2v-8h20v8h-2 M6 14h12v7H6z",
+  other:"M4 4h16v16H4z M9 9h6v6H9z", unknown:"M9 8a3 3 0 0 1 6 0c0 3-3 3-3 6m0 3h.01 M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0",
+  segment:"m12 4 9 5-9 5-9-5zm-9 9 9 5 9-5"
+};
+let section = "report", report = null, saved = [], modelList = [], imported = 0;
+let busy = false, importMessage = "", stateMessage = "", modelMessage = "", comparison = null, comparisonId = "";
+let graphRole = "", search = "", selected = "", camera = null;
+let taskId = "", thread = [], waiting = false, priorId = "";
+let modelId = localStorage.getItem("ghost-intel-model") || "";
+let level = 30;
+const openGroups = new Set();
+
+function el(tag, label = "", css = "") {
+  const node = document.createElement(tag);
+  node.textContent = label;
+  if (css) node.className = css;
+  return node;
+}
+function svg(tag, fields = {}) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(fields)) node.setAttribute(key, value);
+  return node;
+}
+function icon(name) {
+  const node = svg("svg", {class: "icon", "aria-hidden": "true", viewBox: "0 0 24 24"});
+  node.append(svg("path", {d: ICON[name] || ICON.unknown}));
+  return node;
+}
+function button(label, fn, css = "") {
+  const node = el("button", label, css);
+  node.type = "button";
+  node.addEventListener("click", fn);
+  return node;
+}
+function panel(title, css = "") {
+  const node = el("section", "", "surface " + css);
+  if (title) node.append(el("h2", title));
+  return node;
+}
+function disclosure(title) {
+  const node = el("details", "", "disclosure");
+  node.append(el("summary", title));
+  return node;
+}
+function headline(title, copy) {
+  const node = el("div", "", "page-heading");
+  node.append(el("h1", title), el("p", copy));
+  return node;
+}
+async function request(path, data) {
+  const options = {cache: "no-store"};
+  if (data !== undefined) Object.assign(options, {method: "POST",
+    headers: {"Content-Type": "application/json", "X-Ghost-Intel": "1"}, body: JSON.stringify(data)});
+  const response = await fetch("/api/" + path, options);
+  const payload = await response.json();
+  if (!response.ok) throw new Error(payload.error || "Локальный источник недоступен.");
+  return payload;
+}
+function go(next) {
+  section = next;
+  scroll.scrollTop = 0;
+  render();
+  if (next === "data") refreshSaved();
+}
+function textTime(value) {
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? new Date(time).toLocaleString("ru-RU") : "Время неизвестно";
+}
+function evidenceRow(e) {
+  const row = el("article", "", "evidence-row");
+  row.append(el("strong", SOURCE[e.kind] || e.kind), el("small", `${e.source} · ${textTime(e.time)} · ${e.scope}`));
+  const values = [["IP", e.ip], ["MAC", e.mac], ["Имя", e.name], ["Тип", e.topic], ["Сведения", e.detail],
+    ["Роль в отчёте", ROLE[e.role]], ["Порт", e.port], ["Порт соседа", e.peer_port], ["Служба", e.service],
+    ["Состояние", e.state], ["Диапазон", e.prefix]].filter(([, value]) => value);
+  for (const [key, value] of values) row.append(el("p", `${key} · ${value}`, "technical"));
+  return row;
+}
+function openEvidence(refs, table = report?.evidence || {}) {
+  const dialog = document.querySelector("#evidence-dialog");
+  const body = dialog.querySelector(".dialog-body");
+  body.replaceChildren(el("h2", "Доказательства"));
+  for (const ref of refs) {
+    const evidence = table[ref];
+    if (evidence) {
+      const row = evidenceRow(evidence);
+      row.append(el("small", ref, "technical"));
+      body.append(row);
+    }
+  }
+  if (body.childElementCount === 1) body.append(el("p", "Нет отдельных записей для этого вывода.", "muted"));
+  dialog.showModal();
+}
+function proofButton(refs, table) {
+  return button("Показать доказательства", () => openEvidence(refs, table), "quiet");
+}
+async function analyze() {
+  if (busy) return;
+  busy = true;
+  stateMessage = "Читаю локальные источники и объединяю наблюдения…";
+  render();
+  try {
+    report = await request("analyze", {});
+    stateMessage = "Отчёт обновлён.";
+    comparison = null;
+  } catch (error) { stateMessage = error.message; }
+  finally { busy = false; render(); }
+}
+function coverage() {
+  const box = disclosure("Охват и ограничения");
+  box.append(el("p", "Количество относится к учтённым записям. IP и MAC могут измениться. Соседский кэш не подтверждает текущую доступность или физическое соединение."));
+  const unknown = Object.values(report.evidence).filter(row => row.kind === "unavailable");
+  for (const evidence of unknown.slice(0, 20)) box.append(evidenceRow(evidence));
+  const sources = [...new Set(report.coverage.map(row => row[0]))];
+  if (sources.length) {
+    const nested = disclosure(`Источники (${sources.length})`);
+    for (const source of sources) nested.append(el("p", source, "technical"));
+    box.append(nested);
+  }
+  return box;
+}
+function roleList(devices = report.devices, choose = device => {
+  selected = device.id; search = ""; graphRole = ""; camera = null; go("map");
+}) {
+  const list = panel("Роли оборудования", "role-list");
+  const groups = new Map();
+  for (const device of devices) {
+    for (const role of device.roles) {
+      if (!groups.has(role.role)) groups.set(role.role, []);
+      groups.get(role.role).push([device, role]);
+    }
+  }
+  for (const [name, values] of groups) {
+    const group = disclosure(`${ROLE[name]} · ${values.length}`);
+    group.open = openGroups.has(name);
+    group.addEventListener("toggle", () => {
+      if (group.open) openGroups.add(name); else openGroups.delete(name);
+      if (group.open && group.childElementCount === 1) {
+        for (const [device, role] of values.slice(0, 30)) {
+          const line = el("div", "", "intel-item");
+          const title = el("strong", device.label), trust = el("small", PROOF[role.confidence], "trust");
+          line.append(icon(name), title, trust, button("Об узле", () => choose(device), "quiet"));
+          group.append(line);
+        }
+        if (values.length > 30) group.append(el("p", "Первые 30. Остальные доступны через поиск карты.", "muted"));
+      }
+    });
+    if (group.open) queueMicrotask(() => group.dispatchEvent(new Event("toggle")));
+    list.append(group);
+  }
+  list.append(el("small", "Один узел может выполнять несколько функций. Числа групп могут пересекаться."));
+  return list;
+}
+function summary() {
+  const first = panel("Краткое заключение", "insight");
+  const gateways = report.devices.filter(device => device.roles.some(role => role.role === "gateway" && role.confidence === "confirmed"));
+  if (!gateways.length) first.append(el("p", "Шлюз по умолчанию не установлен по доступным данным."));
+  else {
+    const names = gateways.map(d => d.addresses[0] || d.label);
+    first.append(el("p", (gateways.length === 1 ? "Настроенный шлюз: " : "Настроенные шлюзы: ") + names.slice(0, 5).join(", ")));
+    first.append(proofButton(gateways.flatMap(d => d.roles.filter(role => role.role === "gateway").flatMap(role => role.evidence)).slice(0, 12)));
+  }
+  const sources = Object.values(report.evidence).filter(e => ["dns", "local_service", "advertisement"].includes(e.kind));
+  const local = sources.filter(e => e.kind === "local_service");
+  const dns = [...new Set(sources.filter(e => e.kind === "dns" && e.topic !== "search").map(e => e.detail))];
+  const services = sources.filter(e => e.kind === "advertisement");
+  if (dns.length) first.append(el("p", "Настройки DNS: " + dns.slice(0, 4).join(", ")));
+  first.append(el("p", `Записей о локальных сокетах: ${local.length}. Кэшированных объявлений: ${services.length}.`));
+  if (sources.length) first.append(proofButton(sources.slice(0, 12).map(e => e.id)));
+  if (report.subnets.length) first.append(el("p", `Диапазонов по префиксам интерфейсов: ${report.subnets.length}.`));
+  const described = report.links.filter(edge => ["lldp", "declared_physical", "learned_port"].includes(edge.kind));
+  first.append(el("p", described.length ? `Связей по данным LLDP, FDB или инвентаря: ${described.length}.`
+    : "Для карты физических подключений нужны отчёты LLDP или данные администратора.", "muted"));
+  first.append(el("p", `Роль не установлена у ${report.counts.unknown_roles} узлов. ${report.conflicts.length ? "Есть расхождения между источниками." : "Конфликтов идентичности в доступных сведениях не выделено."}`, "muted"));
+  first.append(button("К карте сети", () => go("map")));
+  return first;
+}
+function renderReport() {
+  const heading = headline("Анализ инфраструктуры", "Объедините локальные наблюдения и отчёты администратора в одну карту.");
+  const main = button(busy ? "Анализ выполняется…" : "Анализировать сеть", analyze, "primary");
+  main.disabled = busy;
+  const actions = el("div", "", "actions");
+  actions.append(main, button("Задать вопрос", () => go("chat")));
+  heading.append(actions);
+  out.append(heading);
+  if (stateMessage) {
+    const note = el("p", stateMessage, "muted"); note.setAttribute("role", "status"); out.append(note);
+  }
+  if (!report) {
+    const start = panel("Источники для первого анализа");
+    start.append(el("p", "Начните с пассивных наблюдений Linux или добавьте разрешённые отчёты DHCP, LLDP и сетевого инвентаря."));
+    start.append(button("Добавить отчёт", () => go("data")));
+    out.append(start);
+    return;
+  }
+  const grid = el("div", "", "intel-metrics");
+  for (const [label, value, note] of [
+    ["Учтено узлов", report.counts.known, "Собственный Linux включён в выборку"],
+    ["Соседский кэш", report.counts.source_rows.neighbor || 0, "Число записей"],
+    ["Таблицы DHCP", report.counts.source_rows.dhcp || 0, "Число наблюдений аренды"],
+    ["Неопределённые записи", report.counts.unresolved, "Вне числа учтённых узлов"]
+  ]) {
+    const card = panel("", "metric");
+    card.append(el("strong", String(value), "metric-number"), el("span", label), el("small", note));
+    grid.append(card);
+  }
+  out.append(grid);
+  const content = el("div", "", "intel-grid");
+  content.append(summary(), roleList());
+  out.append(content);
+  if (report.counts.active_by_source.length) {
+    const active = panel("Активные клиенты по отчётам");
+    for (const row of report.counts.active_by_source) {
+      active.append(el("p", `${row.source} · ${row.scope} · ${row.nodes} узлов (${row.rows} записей)`),
+        proofButton(row.evidence.slice(0, 12)));
+    }
+    active.append(el("small", "Числа относятся к последнему отчёту каждого источника. Они не суммируются."));
+    out.append(active);
+  }
+  if (report.conflicts.length) {
+    const conflicts = panel("Что требует сверки");
+    for (const item of report.conflicts.slice(0, 20)) {
+      conflicts.append(el("p", `${item.scope} · ${item.value} · ${item.text}`), proofButton(item.evidence));
+    }
+    out.append(conflicts);
+  }
+  out.append(coverage());
+}
+function selectedCard(device) {
+  const box = panel(device.label);
+  const label = device.counted ? "Учтён в выборке" : "Адрес или запись без подтверждённой идентичности";
+  box.append(el("small", `${device.scope} · ${label}`));
+  if (device.addresses.length) box.append(el("p", device.addresses.join(" · "), "technical"));
+  if (device.macs.length) box.append(el("p", device.macs.join(" · "), "technical"));
+  for (const role of device.roles) {
+    const line = el("div", "", "intel-proof");
+    line.append(el("strong", ROLE[role.role]), el("small", PROOF[role.confidence]), el("p", role.why),
+      proofButton(role.evidence));
+    box.append(line);
+  }
+  const attached = report.links.filter(edge => edge.from === device.id || edge.to === device.id);
+  if (attached.length) {
+    const links = disclosure("Известные связи");
+    const names = new Map([...report.devices, ...report.subnets].map(node => [node.id, node.label]));
+    for (const edge of attached) {
+      const other = edge.from === device.id ? edge.to : edge.from;
+      links.append(el("p", `${names.get(other) || other} · ${LINK[edge.kind]}${edge.ports.some(Boolean) ? " · " + edge.ports.join(" / ") : ""}`), proofButton(edge.evidence));
+    }
+    box.append(links);
+  }
+  box.append(proofButton(device.evidence.slice(0, 30)));
+  return box;
+}
+function mapView(target) {
+  const mobile = matchMedia("(max-width: 680px)").matches;
+  const map = svg("svg", {class: mobile ? "intel-map mobile-map" : "intel-map", role: "group", "aria-label": "Карта инфраструктуры"});
+  const term = search.trim().toLowerCase();
+  const candidates = report.devices.filter(d =>
+    (!graphRole || d.roles.some(r => r.role === graphRole)) &&
+    (!term || [d.label, ...d.addresses, ...d.macs].some(value => value.toLowerCase().includes(term))));
+  const logical = candidates.slice(0, level);
+  const selectedNode = candidates.find(d => d.id === selected);
+  if (selectedNode && !logical.includes(selectedNode)) logical.push(selectedNode);
+  const lanes = [[], [], []];
+  for (const node of logical) {
+    const role = node.roles[0].role;
+    lanes[role === "self" || role === "gateway" ? 0 : role === "switch" || role === "ap" ? 1 : 2].push(node);
+  }
+  if (!search && !graphRole) lanes[1].push(...report.subnets.slice(0, 12));
+  const displayed = lanes.flat(), positions = new Map();
+  const logicalWidth = mobile ? 320 : 790, markWidth = mobile ? 144 : 212;
+  let shortest = 210;
+  if (mobile) {
+    for (const [index, node] of displayed.entries()) {
+      positions.set(node.id, {x: 80 + index % 2 * 160, y: 38 + Math.floor(index / 2) * 55});
+    }
+    shortest = Math.max(shortest, 23 + Math.ceil(displayed.length / 2) * 55);
+    map.setAttribute("width", logicalWidth);
+    map.setAttribute("height", shortest);
+  } else {
+    for (const [index, lane] of lanes.entries()) {
+      for (const [row, d] of lane.entries()) positions.set(d.id, {x: 135 + index * 260, y: 62 + row * 59});
+      shortest = Math.max(shortest, 73 + lane.length * 59);
+    }
+  }
+  const full = {x: 0, y: 0, w: logicalWidth, h: shortest};
+  if (!camera || camera.total !== shortest || camera.width !== logicalWidth)
+    camera = {...full, total: shortest, width: logicalWidth};
+  const legend = el("div", "", "legend intel-legend");
+  for (const [kind, label] of Object.entries(LINK)) legend.append(el("span", label, kind));
+  const actions = el("div", "", "actions");
+  const zoomText = el("small");
+  function paint() {
+    map.setAttribute("viewBox", [camera.x, camera.y, camera.w, camera.h].join(" "));
+    zoomText.textContent = `${Math.round(full.w / camera.w * 100)}%`;
+    map.classList.toggle("zoomed", camera.w < full.w);
+  }
+  function zoom(multiplier) {
+    const w = Math.max(150, Math.min(full.w, camera.w / multiplier));
+    const h = full.h * w / full.w;
+    const focus = positions.get(selected) || {x: camera.x + camera.w / 2, y: camera.y + camera.h / 2};
+    camera = w === full.w ? {...full, total: shortest, width: logicalWidth}
+      : {x: focus.x - w / 2, y: focus.y - h / 2, w, h, total: shortest, width: logicalWidth};
+    paint();
+  }
+  actions.append(button("+", () => zoom(1.33)), button("−", () => zoom(1 / 1.33)),
+    button("Вся сеть", () => { camera = {...full, total: shortest, width: logicalWidth}; paint(); }), zoomText);
+  for (const edge of report.links) {
+    const left = positions.get(edge.from), right = positions.get(edge.to);
+    if (!left || !right) continue;
+    const line = svg("line", {x1: left.x, y1: left.y, x2: right.x, y2: right.y, class: "intel-edge " + edge.kind});
+    const title = svg("title"); title.textContent = LINK[edge.kind] + " " + edge.ports.join(" / "); line.append(title);
+    map.append(line);
+  }
+  const inspect = el("div", "", "selected-node");
+  const marks = new Map();
+  for (const item of displayed) {
+    const {x, y} = positions.get(item.id);
+    const role = item.roles?.[0]?.role || "segment";
+    const mark = svg("g", {class: "map-mark map-mark-" + role, role: "button", tabindex: 0, "aria-label": item.label});
+    const left = x - markWidth / 2;
+    const label = svg("text", {x: left + 35, y: y + 5});
+    const characters = mobile ? 14 : 19;
+    label.textContent = item.label.length <= characters ? item.label : item.label.slice(0, characters - 8) + "…" + item.label.slice(-6);
+    const title = svg("title"); title.textContent = item.label + " · " + (ROLE[role] || "Подсеть");
+    const glyph = svg("svg", {x: left + 10, y: y - 10, width: 20, height: 20, viewBox: "0 0 24 24", class: "map-glyph"});
+    glyph.append(svg("path", {d: ICON[role]}));
+    mark.append(title, svg("rect", {x: left, y: y - 21, width: markWidth, height: 42, rx: 9}), glyph, label);
+    marks.set(item.id, mark);
+    function choose() { selected = item.id; selection(); }
+    mark.addEventListener("click", choose);
+    mark.addEventListener("keydown", event => {
+      if (["Enter", " "].includes(event.key)) { event.preventDefault(); choose(); }
+    });
+    map.append(mark);
+  }
+  function selection() {
+    const node = displayed.find(item => item.id === selected);
+    for (const [id, mark] of marks) mark.setAttribute("aria-pressed", String(node?.id === id));
+    inspect.replaceChildren();
+    if (node?.roles) inspect.append(selectedCard(node));
+    else if (node) {
+      const box = panel(node.label);
+      box.append(el("p", "Вычисленная подсеть интерфейса. Это не физический сегмент."), proofButton(node.evidence));
+      inspect.append(box);
+    }
+  }
+  let drag = null;
+  map.addEventListener("pointerdown", event => {
+    if (event.target.closest(".map-mark") || (event.pointerType === "touch" && camera.w >= full.w)) return;
+    drag = {x: event.clientX, y: event.clientY};
+    map.setPointerCapture(event.pointerId);
+  });
+  map.addEventListener("pointermove", event => {
+    if (!drag) return;
+    const scale = map.getScreenCTM()?.a;
+    if (!scale) return;
+    camera.x -= (event.clientX - drag.x) / scale;
+    camera.y -= (event.clientY - drag.y) / scale;
+    drag = {x: event.clientX, y: event.clientY};
+    paint();
+  });
+  map.addEventListener("lostpointercapture", () => { drag = null; });
+  paint(); selection();
+  target.replaceChildren(legend, actions, map, el("small", `Показано ${logical.length} из ${candidates.length} узлов по фильтру.`), inspect);
+  if (candidates.length > logical.length) target.append(button("Показать ещё", () => { level += 30; mapView(target); }));
+  if (candidates.length) target.append(roleList(candidates, device => {
+    selected = device.id;
+    if (!marks.has(selected)) { mapView(target); return; }
+    selection();
+    inspect.scrollIntoView({block: "nearest"});
+  }));
+}
+function renderMap() {
+  out.append(headline("Карта сети", "Цвет и тип линии показывают, откуда взялась связь. Узел открывает доказательства."));
+  if (!report) { out.append(button("Перейти к анализу", () => go("report"), "primary")); return; }
+  const filters = el("div", "", "actions");
+  const input = el("input");
+  input.setAttribute("aria-label", "Поиск по IP, MAC или имени");
+  input.placeholder = "Поиск по IP, MAC или имени";
+  input.value = search;
+  const select = el("select");
+  select.setAttribute("aria-label", "Фильтр по роли");
+  select.add(new Option("Все роли", ""));
+  for (const [key, label] of Object.entries(ROLE)) select.add(new Option(label, key));
+  select.value = graphRole;
+  const canvas = panel("", "map-wrapper");
+  function update() { level = 30; camera = null; mapView(canvas); }
+  input.addEventListener("input", () => { search = input.value; update(); });
+  select.addEventListener("change", () => { graphRole = select.value; update(); });
+  filters.append(input, select);
+  out.append(filters, canvas);
+  mapView(canvas);
+}
+
+function modelPicker() {
+  const select = el("select");
+  select.setAttribute("aria-label", "Модель Ollama");
+  select.add(new Option("Без нейросети", ""));
+  for (const model of modelList) select.add(new Option(model.name, model.name));
+  select.value = modelList.some(item => item.name === modelId) ? modelId : "";
+  select.addEventListener("change", () => { modelId = select.value; localStorage.setItem("ghost-intel-model", modelId); });
+  return select;
+}
+async function updateModels() {
+  try {
+    const stack = await request("models");
+    modelList = stack.models;
+    modelMessage = stack.enabled
+      ? (modelList.length ? "Доступны локальные модели GGUF." : "Совместимых локальных моделей не найдено.")
+      : "Ollama выключена. Запустите аналитику с --ollama, чтобы выбрать модель.";
+  } catch (error) { modelMessage = error.message; }
+  render();
+}
+async function refreshSaved() {
+  try { saved = (await request("snapshots")).snapshots; }
+  catch (error) { importMessage = error.message; }
+  if (section === "data") render();
+}
+function snapshotPicker() {
+  const select = el("select");
+  select.setAttribute("aria-label", "Сохранённый снимок");
+  select.add(new Option("Без сравнения", ""));
+  for (const entry of saved) select.add(new Option(entry.label + " · " + textTime(entry.time), entry.id));
+  return select;
+}
+function renderData() {
+  out.append(headline("Данные и настройки", "Добавьте разрешённые отчёты, сохраните выборку и настройте локальную модель."));
+  const forms = el("div", "", "intel-grid");
+  const files = panel("Административные отчёты");
+  const file = el("input");
+  file.type = "file"; file.accept = ".csv,.json"; file.setAttribute("aria-label", "Отчёт CSV или JSON");
+  const picker = el("label", "", "upload-picker");
+  const filename = el("span", "Выбрать CSV или JSON");
+  picker.append(file, filename);
+  file.addEventListener("change", () => { filename.textContent = file.files[0]?.name || "Выбрать CSV или JSON"; });
+  const upload = el("div", "", "actions");
+  files.append(el("p", `Принято записей: ${imported}. Поддерживаются DHCP, списки маршрутизаторов, таблицы коммутаторов, LLDP и инвентарь.`),
+    el("small", "Файл остаётся на Linux. Для привязки к наблюдениям укажите тот же scope, например if:enp3s0."), upload);
+  upload.append(picker, button("Импортировать", async () => {
+      try {
+        const chosen = file.files[0];
+        if (!chosen || chosen.size > 512 * 1024) throw Error("Выберите UTF-8 файл до 512 КиБ.");
+        const payload = await request("import", {name: chosen.name, content: await chosen.text()});
+        imported = payload.total;
+        if (payload.report) report = payload.report;
+        importMessage = `Добавлено записей: ${payload.added}. Дубликаты пропущены.`;
+      } catch (error) { importMessage = error.message; }
+      render();
+    }, "primary"));
+  const settings = panel("Локальная модель");
+  settings.append(el("p", "Выберите установленную модель. Сетевые имена, IP, MAC и необработанные отчёты в контекст не попадают.", "muted"),
+    modelPicker(), button("Найти модели", updateModels), el("p", modelMessage, "muted"));
+  forms.append(files, settings);
+  out.append(forms);
+  if (importMessage) out.append(el("p", importMessage, "notice"));
+  const history = panel("Сохранённые снимки");
+  const name = el("input");
+  name.maxLength = 60; name.placeholder = "Название снимка"; name.setAttribute("aria-label", "Название снимка");
+  const choices = snapshotPicker();
+  choices.value = comparisonId;
+  choices.addEventListener("change", () => { comparisonId = choices.value; });
+  const save = button("Сохранить текущий", async () => {
+    try { await request("save", {label: name.value}); importMessage = "Снимок сохранён локально."; await refreshSaved(); }
+    catch (error) { importMessage = error.message; render(); }
+  }, "primary");
+  save.disabled = !report;
+  const now = el("div", "", "actions"); now.append(name, save);
+  const compareAction = button("Сравнить с текущим", async () => {
+    if (!choices.value) return;
+    try { comparison = await request("compare", {id: choices.value}); render(); }
+    catch (error) { importMessage = error.message; render(); }
+  });
+  const row = el("div", "", "actions"); row.append(choices, compareAction);
+  history.append(el("p", "Снимки сохраняются только после команды пользователя."), now, row);
+  if (comparison) {
+    history.append(el("small", comparison.coverage_changed ? "Охват источников изменился." : "Набор источников совпадает."));
+    for (const [key, label] of [["only_current", "Только в текущей выборке"], ["only_previous", "Только в сохранённой"],
+      ["changed", "Изменились адреса или назначения"]]) {
+      const list = disclosure(`${label} · ${comparison[key].length}`);
+      for (const id of comparison[key].slice(0, 80)) list.append(el("p", comparison.names[id] || id, "technical"));
+      history.append(list);
+    }
+  }
+  out.append(history);
+}
+let questionDraft = "";
+async function ask() {
+  if (waiting || !questionDraft.trim()) return;
+  const question = questionDraft.trim();
+  questionDraft = "";
+  thread.push({type: "user", question});
+  waiting = true;
+  render();
+  try {
+    const data = await request("ask", {question, model: modelId, prior: priorId});
+    taskId = data.id;
+    if (section === "chat") render();
+    pollAnswer(taskId);
+  } catch (error) {
+    waiting = false;
+    thread.push({type: "agent", error: error.message});
+    render();
+  }
+}
+async function pollAnswer(id) {
+  try {
+    const data = await request("answer/" + id);
+    if (id !== taskId) return;
+    if (data.state === "running" || data.state === "cancelling") {
+      setTimeout(() => pollAnswer(id), 550);
+      return;
+    }
+    waiting = false; taskId = "";
+    thread.push({type: "agent", ...data});
+  } catch (error) {
+    waiting = false; taskId = "";
+    thread.push({type: "agent", error: error.message});
+  }
+  if (section === "chat") {
+    render();
+    document.querySelector(".analyst-thread")?.lastElementChild?.scrollIntoView({block: "nearest"});
+  }
+}
+function renderChat() {
+  out.append(headline("Аналитик GHOST", "Задайте вопрос о текущей выборке. Ответы по модели показываются только после проверки ссылок на доказательства."));
+  if (!report) { out.append(button("Сначала проанализировать сеть", () => go("report"), "primary")); return; }
+  const controls = panel("Контекст вопроса");
+  const choices = el("div", "", "actions");
+  const prior = snapshotPicker(); prior.value = priorId;
+  prior.addEventListener("change", () => { priorId = prior.value; });
+  choices.append(modelPicker(), prior, button("Найти модели", updateModels));
+  controls.append(choices, el("small", modelMessage || "При необходимости выберите сохранённый снимок для сравнения."));
+  const log = el("section", "", "analyst-thread");
+  if (!thread.length) {
+    const hints = panel("Примеры вопросов");
+    const examples = el("div", "", "actions");
+    for (const question of ["Как устроена эта сеть?", "Что выполняет роль шлюза?", "Почему часть устройств неизвестна?"])
+      examples.append(button(question, () => { questionDraft = question; render(); document.querySelector("#question").focus(); }));
+    hints.append(examples);
+    log.append(hints);
+  }
+  for (const item of thread) {
+    if (item.type === "user") {
+      const question = panel("", "user-question"); question.append(el("p", item.question)); log.append(question);
+      continue;
+    }
+    const card = panel(item.model ? "Ответ локальной модели" : "Детерминированный анализ");
+    if (item.state === "cancelled") card.append(el("p", "Генерация остановлена."));
+    if (item.error) card.append(el("p", item.error, "notice"));
+    if (item.answer?.status === "insufficient") card.append(el("p", "Модель не нашла достаточных доказательств в доступном контексте."));
+    for (const entry of item.answer?.items || []) {
+      const piece = el("div", "", "intel-proof");
+      if (entry.kind !== "evidence") piece.append(el("small", entry.kind === "hypothesis" ? "Гипотеза · см. основания" : "Как уточнить"));
+      piece.append(el("p", entry.text));
+      if (entry.evidence.length) piece.append(proofButton(entry.evidence, item.evidence));
+      card.append(piece);
+    }
+    log.append(card);
+  }
+  const form = el("form", "", "surface analyst-compose");
+  const question = el("textarea");
+  question.id = "question"; question.required = true; question.maxLength = 600;
+  question.placeholder = "Например, есть ли признаки серверной инфраструктуры?";
+  question.setAttribute("aria-label", "Вопрос о сети");
+  question.value = questionDraft;
+  question.addEventListener("input", () => { questionDraft = question.value; });
+  const submit = el("button", waiting ? "Анализирую…" : "Спросить", "primary");
+  submit.disabled = waiting;
+  form.append(question, submit);
+  form.addEventListener("submit", event => { event.preventDefault(); ask(); });
+  if (waiting && taskId) form.append(button("Отменить", async () => {
+    try { await request("cancel", {id: taskId}); }
+    catch (error) { thread.push({type: "agent", error: error.message}); render(); }
+  }));
+  out.append(controls, log, form);
+}
+function render() {
+  out.replaceChildren();
+  for (const tab of document.querySelectorAll("nav button")) {
+    if (tab.dataset.tab === section) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
+  }
+  ({report: renderReport, map: renderMap, data: renderData, chat: renderChat})[section]();
+}
+for (const tab of document.querySelectorAll("nav button")) {
+  const icons = {report: "self", map: "switch", chat: "server", data: "other"};
+  tab.prepend(icon(icons[tab.dataset.tab]));
+  tab.addEventListener("click", () => {
+    go(tab.dataset.tab);
+    if (section === "chat") refreshSaved().then(() => { if (section === "chat") render(); });
+  });
+}
+document.querySelector(".brand").addEventListener("click", () => go("report"));
+document.querySelector("#close-evidence").addEventListener("click", () => document.querySelector("#evidence-dialog").close());
+render();
+request("state").then(result => {
+  report = result.report; imported = result.imported;
+  if (result.ollama_problem) modelMessage = result.ollama_problem;
+  render();
+}).catch(error => { stateMessage = error.message; render(); });

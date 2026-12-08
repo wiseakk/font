@@ -32,7 +32,8 @@ struct Job {
         const size_t op = delim ? size_t(delim - body) : count;
         const bool ok = (delim && ((op == 3 && (!strncmp(body, "tcp", 3) ||
                         !strncmp(body, "dns", 3) || !strncmp(body, "lab", 3))) ||
-                        (op == 4 && !strncmp(body, "page", 4))));
+                        (op == 4 && !strncmp(body, "page", 4)) ||
+                        (op == 8 && !strncmp(body, "analysis", 8))));
         if (!ok) return 400;
         strcpy(task, body);
         if (!++id) ++id;
@@ -71,7 +72,7 @@ struct Job {
         if (strcmp(f[0], "T")) return false;
         uint32_t requested, token, checksum;
         if (count < 4 || !number(f[1], requested) || requested != id || !running() || !delivered) {
-            if (!strcmp(f[2], "E")) reply("Q\tstale");
+            if (count > 2 && !strcmp(f[2], "E")) reply("Q\tstale");
             return true;
         }
         if (count == 5 && number(f[2], token) && token == next && *f[3] && strlen(f[3]) <= 40 &&

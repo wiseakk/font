@@ -67,6 +67,8 @@ def socket_family(host):
 
 def tcp_check(host, port, stop):
     target = endpoint(host, port)
+    if stop.is_set():
+        raise InterruptedError
     start = time.monotonic()
     try:
         with socket.socket(socket_family(host), socket.SOCK_STREAM) as conn:

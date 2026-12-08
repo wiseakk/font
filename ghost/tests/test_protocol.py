@@ -237,6 +237,9 @@ class FirmwareTests(unittest.TestCase):
         ident = json.loads(self.http('/api/job', b'lab\ttcp')[1])['id']
         self.link.send(b'P\t1\n', deadline())
         self.link.expect(f'J\tstart\t{ident}\tlab\ttcp'.encode(), deadline())
+        self.link.send(b'T\nT\t1\n', deadline())
+        self.link.send(b'P\t1\n', deadline())
+        self.link.expect(f'J\tkeep\t{ident}'.encode(), deadline())
         self.link.send(f'T\t{ident}\t0\tkey\tvalue\nT\t{ident}\tE\t1\t0\n'.encode(), deadline())
         self.link.expect(b'Q\tbad', deadline())
         self.assertIn('error\ttransfer', json.loads(self.http('/api/job')[1])['rows'])
