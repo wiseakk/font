@@ -2,56 +2,76 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#101015">
   <title>GHOST</title>
   <link rel="stylesheet" href="/style.css">
   <script defer src="/app.js"></script>
 </head>
 <body>
-  <header>
-    <h1>GHOST</h1>
-    <p id="status" role="status">Подключение к ESP…</p>
-    <details class="system"><summary>Устройство</summary><p id="system-metrics"></p></details>
-  </header>
-  <nav aria-label="Разделы">
-    <button data-tab="Intelligence" aria-current="page">Обзор</button>
-    <button data-tab="Devices">Узлы</button>
-    <button data-tab="Map">Карта</button>
-    <button data-tab="Investigation">Investigation</button>
-    <button data-tab="Messenger">Messenger<span id="badge" hidden></span></button>
-    <details class="nav-more">
-      <summary>Ещё</summary>
-      <div class="secondary-nav">
-        <button data-tab="Events">Журнал</button>
-        <button data-tab="Compare">Снимки</button>
-        <button data-tab="Cyber Range">Cyber Range</button>
-        <button data-tab="Settings">Настройки</button>
+  <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2h-4v-7H9v7H5a2 2 0 0 1-2-2z"/></symbol>
+    <symbol id="i-network" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="6" rx="1.5"/><rect x="2" y="16" width="6" height="6" rx="1.5"/><rect x="16" y="16" width="6" height="6" rx="1.5"/><path d="M12 8v4M5 16v-4h14v4"/></symbol>
+    <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5H4l1.2-3.6A8.5 8.5 0 1 1 21 11.5Z"/><path d="M8 11.5h8M8 15h4"/></symbol>
+    <symbol id="i-lab" viewBox="0 0 24 24"><path d="M9 3h6m-5 0v7l-6.3 8.7A1.5 1.5 0 0 0 5 21h14a1.5 1.5 0 0 0 1.3-2.3L14 10V3M7 15h10"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><path d="m10 3-.8 2.4-2 .9-2.3-.9-2 3.4 1.7 1.8v2.8l-1.7 1.8 2 3.4 2.3-.9 2 .9.8 2.4h4l.8-2.4 2-.9 2.3.9 2-3.4-1.7-1.8v-2.8l1.7-1.8-2-3.4-2.3.9-2-.9L14 3z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="M20 12H5m6 6-6-6 6-6"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-wifi" viewBox="0 0 24 24"><path d="M3 9a14 14 0 0 1 18 0M6 13a9 9 0 0 1 12 0m-9 4a4.5 4.5 0 0 1 6 0"/><circle cx="12" cy="21" r=".7"/></symbol>
+    <symbol id="i-chip" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><rect x="9.5" y="9.5" width="5" height="5" rx=".7"/><path d="M9 3v3m6-3v3M9 18v3m6-3v3M3 9h3m-3 6h3m12-6h3m-3 6h3"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m7 9 3 3-3 3m6 0h4"/></symbol>
+    <symbol id="i-person" viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M5 20v-1a7 7 0 1 1 14 0v1"/></symbol>
+    <symbol id="i-group" viewBox="0 0 24 24"><path d="M2 20v-2a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v2m3-7a5 5 0 0 1 4 5v2"/><circle cx="8.5" cy="7" r="3"/><path d="M16 4a3 3 0 1 1 0 6"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5zm-9 9 9 5 9-5M3 16l9 5 9-5"/></symbol>
+    <symbol id="i-send" viewBox="0 0 24 24"><path d="m3 11 18-8-7 18-3-8-8-2Zm8 2 6-6"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/></symbol>
+    <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></symbol>
+    <symbol id="i-minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+  </svg>
+  <div class="shell">
+    <header class="topbar">
+      <button class="brand" type="button" aria-label="GHOST, на главную">GHOST</button>
+      <span class="header-state" id="header-state"></span>
+      <button class="icon-button settings-button" id="settings-button" type="button" aria-label="Настройки"><svg class="icon"><use href="#i-settings"/></svg></button>
+    </header>
+    <nav class="main-nav" aria-label="Основные разделы">
+      <button data-tab="home" type="button" aria-current="page"><svg class="icon"><use href="#i-home"/></svg><span>Главная</span></button>
+      <button data-tab="network" type="button"><svg class="icon"><use href="#i-network"/></svg><span>Сеть</span></button>
+      <button data-tab="chat" type="button"><svg class="icon"><use href="#i-chat"/></svg><span>Чат</span><span id="badge" class="nav-badge" hidden></span></button>
+      <button data-tab="lab" type="button"><svg class="icon"><use href="#i-lab"/></svg><span>Лаборатория</span></button>
+    </nav>
+    <main id="workspace">
+      <div id="network" class="content"></div>
+      <div id="chat-screen" class="content chat-screen" hidden>
+        <div class="chat-layout">
+          <aside class="threads" aria-label="Диалоги">
+            <div class="threads-head"><h1>Чат</h1><p>Общение в Wi-Fi GHOST</p></div>
+            <form id="profile" class="profile">
+              <label for="nick">Ваше имя в чате</label>
+              <div class="field-row"><input id="nick" required maxlength="32" autocomplete="off" placeholder="Например, Саша"><button class="primary" id="profile-action">Войти</button></div>
+            </form>
+            <div id="thread-list"></div>
+            <p id="chat-error" class="chat-error" role="status"></p>
+          </aside>
+          <section id="conversation" class="conversation" aria-label="Переписка">
+            <div id="chat-placeholder" class="chat-placeholder"></div>
+            <header id="thread-header" class="thread-header" hidden>
+              <button id="chat-back" class="icon-button chat-back" aria-label="К диалогам" type="button"><svg class="icon"><use href="#i-back"/></svg></button>
+              <span class="avatar" id="thread-avatar"></span>
+              <div class="thread-title"><h2 id="thread-title"></h2><p id="thread-subtitle"></p></div>
+            </header>
+            <div id="messages" class="messages" role="log" aria-label="Сообщения" hidden></div>
+            <form id="send" class="composer" hidden>
+              <p id="send-error" class="chat-error" role="status"></p>
+              <div class="field-row"><input id="message" maxlength="240" required autocomplete="off" aria-label="Сообщение" placeholder="Сообщение"><button class="icon-button send-button" aria-label="Отправить"><svg class="icon"><use href="#i-send"/></svg></button></div>
+            </form>
+          </section>
+        </div>
       </div>
-    </details>
-  </nav>
-  <main>
-    <section id="network" aria-label="Сведения о сети"></section>
-    <section id="messenger" aria-label="Чат" hidden>
-      <h2>Messenger</h2>
-      <form id="profile">
-        <label for="nick">Никнейм</label>
-        <input id="nick" required maxlength="32" autocomplete="off">
-        <button id="profile-action">Войти</button>
-      </form>
-      <p id="chat-error" role="status"></p>
-      <section id="conversation" hidden>
-        <p id="people"></p>
-        <ol id="messages" aria-label="История сообщений"></ol>
-        <form id="send">
-          <label for="recipient">Кому</label>
-          <select id="recipient"><option value="0">Общий чат</option></select>
-          <label for="message">Сообщение</label>
-          <input id="message" maxlength="240" required autocomplete="off">
-          <button>Отправить</button>
-        </form>
-      </section>
-      <p class="muted">Личные сообщения доступны отправителю и получателю по сессии. Соединение с ESP использует HTTP.</p>
-    </section>
-  </main>
+    </main>
+  </div>
 </body>
 </html>

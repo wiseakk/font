@@ -14,6 +14,7 @@ struct User {
 
 struct Message {
     uint32_t id = 0, from = 0, to = 0;
+    uint64_t sentAt = 0;
     char nick[NickSize + 1]{}, body[BodySize + 1]{};
     bool visible(uint32_t user) const { return id && (!to || user == from || user == to); }
 };
@@ -71,7 +72,7 @@ public:
         return nullptr;
     }
 
-    int send(User& user, uint32_t to, const char* body, uint32_t now) {
+    int send(User& user, uint32_t to, const char* body, uint32_t now, uint64_t uptime) {
         if (!validText(body, BodySize) || to == user.id) return 400;
         if (to) {
             bool found = false;
@@ -86,6 +87,7 @@ public:
         message.id = ++lastMessage;
         message.from = user.id;
         message.to = to;
+        message.sentAt = uptime;
         strcpy(message.nick, user.nick);
         strcpy(message.body, body);
         return 204;

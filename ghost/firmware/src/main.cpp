@@ -13,6 +13,14 @@ Wire wire;
 Chat chat;
 Request request;
 uint32_t clientSince, bootId;
+uint32_t lastTick;
+uint64_t uptimeMs;
+
+uint64_t uptime(uint32_t now) {
+    uptimeMs += uint32_t(now - lastTick);
+    lastTick = now;
+    return uptimeMs;
+}
 bool mounted, ap, restartAp;
 char apKey[64]{};
 uint8_t output[768];
@@ -146,6 +154,7 @@ void status(uint32_t now) {
 }
 
 void history(const User& user, uint32_t now) {
+    const uint64_t readAt = uptime(now);
     headers(200, "application/json");
     format("{\"self\":%lu,\"boot\":%lu,\"nick\":", static_cast<unsigned long>(user.id),
                   static_cast<unsigned long>(bootId));
@@ -170,6 +179,9 @@ void history(const User& user, uint32_t now) {
         quote(msg.nick);
         emit(",\"body\":");
         quote(msg.body);
+        const uint64_t age = readAt - msg.sentAt;
+        if (age <= UINT32_MAX) format(",\"age_ms\":%lu", static_cast<unsigned long>(age));
+        else emit(",\"age_ms\":null");
         emit('}');
         comma = true;
     }
@@ -225,7 +237,7 @@ void handle(uint32_t now) {
         *content++ = 0;
         uint32_t to;
         if (!number(request.body, to)) return plain(400, "Invalid recipient");
-        const int result = chat.send(*user, to, content, now);
+        const int result = chat.send(*user, to, content, now, uptime(now));
         return plain(result, result == 204 ? "" : "Message rejected");
     }
     plain(404, "Not found");
@@ -275,6 +287,7 @@ void setup() {
 }
 
 void loop() {
+    uptime(millis());
     pollUart();
     if (restartAp) {
         restartAp = false;

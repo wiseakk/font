@@ -198,6 +198,11 @@ class FirmwareTests(unittest.TestCase):
         msg = '<img src=x onerror=alert(1)> \\ "'
         self.assertEqual(self.http('/api/send', f'{bob}\n{msg}'.encode(), a)[0], 204)
         self.assertEqual(self.messages(a)['messages'][0]['body'], msg)
+        first_age = self.messages(a)['messages'][0]['age_ms']
+        self.assertGreaterEqual(first_age, 0)
+        self.assertEqual(self.http('/api/send', b'0\nspam', a)[0], 429)
+        self.control(b'TIME 1200')
+        self.assertGreaterEqual(self.messages(b)['messages'][0]['age_ms'] - first_age, 1200)
         self.assertEqual(self.messages(b)['messages'][0]['body'], msg)
         self.assertFalse(self.messages(c)['messages'])
         self.assertEqual(self.http('/api/messages')[0], 401)
@@ -206,7 +211,6 @@ class FirmwareTests(unittest.TestCase):
         self.assertEqual(self.http('/api/send', b'0\n' + b'x' * 241, a)[0], 400)
         self.assertEqual(self.http('/api/send', b'x' * 253, a)[0], 413)
         self.assertEqual(self.http('/api/send', b'0\n\xff', a)[0], 400)
-        self.assertEqual(self.http('/api/send', b'0\nspam', a)[0], 429)
         self.assertEqual(self.http('/api/send', b'0\nhello', b, b'Transfer-Encoding: chunked\r\n')[0], 400)
         self.assertEqual(self.control(b'TIME 18001'), b'OK')
         self.assertEqual(self.messages(b)['nick'], 'New')
