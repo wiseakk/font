@@ -79,6 +79,11 @@
 .import-scroll { overflow: auto; margin-block: 10px; }
 .import-scroll table { border-collapse: collapse; width: 100%; }
 .import-scroll :is(td, th) { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--line); }
+.study-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-block: 12px; }
+.study-controls select { max-width: min(100%, 380px); }
+.study-option { display: flex; gap: 8px; align-items: center; padding-block: 5px; }
+.study-option input[type="checkbox"] { min-width: 0; width: auto; }
+.archive-json { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 65vh; overflow: auto; }
 @media (max-width: 680px) {
   .intel-grid { grid-template-columns: minmax(0, 1fr); }
   .intel-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }

@@ -12,12 +12,14 @@ import secrets
 import stat
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from analyst_model import DEFAULT_CONTEXT, DEFAULT_LENGTH, Cancellation, LocalOllama, make_context, settings
 from import_wizard import preview as preview_report
 from infrastructure import MAX_IMPORT, analyze, clean, compare, import_report, observation
 from local_sources import collect_deep
+from ghost_archive import MAX_ARCHIVE
+from research import StudyStore, export_report
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = {
@@ -100,8 +102,10 @@ class SnapshotStore:
 
 
 class State:
-    def __init__(self, directory, imports=(), ollama=None, collector=collect_deep):
+    def __init__(self, directory, imports=(), ollama=None, collector=collect_deep, offline=False):
         self.store = SnapshotStore(directory)
+        self.studies = StudyStore(directory)
+        self.offline = offline
         self.imported = {row['id']: row for row in imports}
         self.report, self.snapshot = None, None
         self.ollama = ollama
@@ -136,6 +140,8 @@ class State:
             return {'models': models, 'enabled': True, 'report': self.report}
 
     def run_analysis(self):
+        if self.offline:
+            raise ValueError('Локальный сбор отключён. Откройте сохранённое исследование.')
         if not self.analysis_lock.acquire(blocking=False):
             raise ValueError('Анализ уже выполняется.')
         try:
@@ -171,6 +177,8 @@ class State:
             return result
 
     def add_records(self, rows):
+        if self.offline:
+            raise ValueError('В режиме --offline импортируйте подготовленный архив .ghost.')
         with self.lock:
             incoming = {row['id']: row for row in rows}
             if len(self.imported.keys() | incoming.keys()) > MAX_ADMIN_ROWS:
@@ -185,9 +193,10 @@ class State:
     def status(self):
         with self.lock:
             return {'report': self.report, 'imported': len(self.imported), 'analyzing': self.analysis_lock.locked(),
-                    'ollama': self.ollama is not None}
+                    'ollama': self.ollama is not None, 'offline': self.offline}
 
-    def start_answer(self, question, model, prior, preferences=None, previous_turns=None):
+    def start_answer(self, question, model, prior, preferences=None, previous_turns=None,
+                     research=None, frame=None, prior_frame=None):
         if not isinstance(question, str) or not 1 <= len(question.strip()) <= 600:
             raise ValueError('Введите вопрос до 600 символов.')
         if not isinstance(model, str) or len(model) > 100:
@@ -197,6 +206,9 @@ class State:
             raise ValueError('Настройки генерации должны быть объектом.')
         options = settings(preferences.get('context', DEFAULT_CONTEXT), preferences.get('length', DEFAULT_LENGTH),
                            preferences.get('privacy', 'masked'), preferences.get('device', ''))
+        window = preferences.get('window', 'frame')
+        if window not in ('frame', 'study'):
+            raise ValueError('Неизвестный охват вопроса.')
         previous_turns = previous_turns if previous_turns is not None else []
         if not isinstance(previous_turns, list) or len(previous_turns) > 5 or any(
                 not isinstance(token, str) or not re.fullmatch(r'[a-f0-9]{20}', token) for token in previous_turns):
@@ -204,14 +216,25 @@ class State:
         with self.lock:
             if self.generation and self.generation['state'] in ('running', 'cancelling'):
                 raise ValueError('Дождитесь завершения предыдущего вопроса или отмените его.')
-            previous = self.store.read(prior)['report'] if prior else None
-            report = self.report
+            if research:
+                if prior:
+                    raise ValueError('Сравнивайте архив только с его снимками или явно объедините исследования.')
+                report = self.studies.series(research, frame) if window == 'study' else self.studies.report(research, frame)
+                previous = self.studies.report(research, prior_frame) if prior_frame is not None else None
+                conversation = (research, frame, window)
+            else:
+                if self.offline and (prior or options['device']):
+                    raise ValueError('Выберите архив для вопроса об исследовании.')
+                previous = self.store.read(prior)['report'] if prior else None
+                report = self.report
+                conversation = ('local', None)
             if options['device'] and not any(node['id'] == options['device'] for node in (report or {}).get('devices', [])):
                 raise ValueError('Выбранного узла больше нет в текущей выборке.')
-            history = [self.recent[token] for token in previous_turns if token in self.recent]
+            history = [self.recent[token] for token in previous_turns if token in self.recent
+                       and self.recent[token]['conversation'] == conversation]
             signal = Cancellation()
             task = {'id': secrets.token_hex(10), 'state': 'running', 'signal': signal,
-                    'model': model, 'answer': {'items': []}, 'evidence': {}}
+                    'model': model, 'answer': {'items': []}, 'evidence': {}, 'conversation': conversation}
             self.generation = task
             threading.Thread(target=self.complete, args=(task, model, report, question, previous, options, history),
                              daemon=True).start()
@@ -255,7 +278,8 @@ class State:
             if response.get('status') == 'answer':
                 # Only general text is remembered verbatim. Network facts are retrieved from the selected snapshot again.
                 general = ' '.join(item['text'] for item in response['items'] if item['kind'] == 'explanation')
-                self.recent[task['id']] = {'question': question, 'answer': general[:550]}
+                self.recent[task['id']] = {'question': question, 'answer': general[:550],
+                                           'conversation': task['conversation']}
                 while len(self.recent) > 16:
                     self.recent.pop(next(iter(self.recent)))
 
@@ -267,7 +291,7 @@ class State:
             if cancel and task['state'] == 'running':
                 task['state'] = 'cancelling'
                 task['signal'].cancel()
-            return {key: value for key, value in task.items() if key != 'signal'}
+            return {key: value for key, value in task.items() if key not in ('signal', 'conversation')}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -283,13 +307,15 @@ class Handler(BaseHTTPRequestHandler):
     def state(self):
         return self.server.state
 
-    def send(self, code, body, content_type='application/json; charset=utf-8'):
+    def send(self, code, body, content_type='application/json; charset=utf-8', download=''):
         self.send_response(code)
         self.send_header('Content-Type', content_type)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
+        if download:
+            self.send_header('Content-Disposition', f'attachment; filename="{download}"')
         self.send_header('Content-Security-Policy', "default-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         self.end_headers()
         try:
@@ -314,7 +340,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.check_origin():
             return
-        path = urlsplit(self.path).path
+        address = urlsplit(self.path)
+        path = address.path
         if path in ASSETS:
             asset, media = ASSETS[path]
             try:
@@ -329,6 +356,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.response(200, {'snapshots': self.state.store.listing()})
             elif path == '/api/models':
                 self.response(200, self.state.available_models())
+            elif path == '/api/studies':
+                self.response(200, {'studies': self.state.studies.listing()})
+            elif path.startswith('/api/studies/'):
+                self.study_read(path, parse_qs(address.query, max_num_fields=8))
             elif path.startswith('/api/answer/'):
                 task = self.state.task(path.rsplit('/', 1)[1])
                 self.response(200 if task else 404, task or {'error': 'Вопрос не найден.'})
@@ -337,14 +368,50 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError, HTTPException) as err:
             self.response(503, {'error': clean(str(err), 140) or 'Локальный источник недоступен.'})
 
+    def study_read(self, path, query):
+        _, _, _, token, action = path.split('/')
+
+        def integer(key, default='0'):
+            value = query.get(key, [default])[0]
+            if not value.isascii() or not value.isdecimal() or len(value) > 8:
+                raise ValueError('Неверный номер снимка или записи.')
+            return int(value)
+
+        frame = integer('frame')
+        repo = self.state.studies
+        if action == 'report':
+            self.response(200, repo.report(token, frame))
+        elif action == 'raw':
+            self.response(200, repo.raw(token, frame, query.get('category', [''])[0], query.get('q', [''])[0],
+                                        integer('offset'), integer('limit', '50')))
+        elif action == 'compare':
+            self.response(200, repo.compare(token, integer('prior'), frame))
+        elif action in ('html', 'md'):
+            content_type = 'text/html' if action == 'html' else 'text/markdown'
+            self.send(200, export_report(repo.report(token, frame), action), content_type + '; charset=utf-8',
+                      download='ghost-report.' + action)
+        else:
+            self.response(404, {'error': 'Действие недоступно.'})
+
     def do_POST(self):
         if not self.check_origin(post=True):
             return
         length = self.headers.get('Content-Length', '')
-        if self.headers.get('Transfer-Encoding') or not length.isascii() or not length.isdecimal() or len(length) > 8:
+        if self.headers.get('Transfer-Encoding') or not length.isascii() or not length.isdecimal() or len(length) > 9:
             self.response(400, {'error': 'Неверная длина запроса.'})
             return
         size = int(length)
+        path = urlsplit(self.path).path
+        if path == '/api/studies/import':
+            if size > MAX_ARCHIVE:
+                self.response(413, {'error': 'Архив больше 96 МиБ.'})
+                return
+            try:
+                label = unquote(self.headers.get('X-Ghost-Name', 'capture.ghost'))[:160]
+                self.response(200, self.state.studies.ingest(self.rfile, size, label))
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                self.response(400, {'error': clean(str(exc), 160) or 'Архив не прочитан.'})
+            return
         if size > MAX_REQUEST:
             self.response(413, {'error': 'Запрос выше предела.'})
             return
@@ -352,7 +419,6 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(size))
             if not isinstance(body, dict):
                 raise ValueError('Требуется объект JSON.')
-            path = urlsplit(self.path).path
             if path == '/api/analyze':
                 result = self.state.run_analysis()
             elif path == '/api/import':
@@ -375,7 +441,10 @@ class Handler(BaseHTTPRequestHandler):
                 result['names'] = {key: names[key] for key in result['only_current'] + result['only_previous'] + result['changed']}
             elif path == '/api/ask':
                 result = {'id': self.state.start_answer(body.get('question'), body.get('model', ''), body.get('prior'),
-                                                        body.get('settings'), body.get('history'))}
+                                                        body.get('settings'), body.get('history'), body.get('research'),
+                                                        body.get('frame'), body.get('prior_frame'))}
+            elif path == '/api/studies/merge':
+                result = self.state.studies.merge(body.get('ids'), body.get('title'))
             elif path == '/api/cancel':
                 result = self.state.task(body.get('id'), cancel=True)
                 if result is None:
@@ -400,6 +469,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--report', action='append', type=Path, default=[])
+    parser.add_argument('--archive', action='append', type=Path, default=[], help='import a .ghost archive')
+    parser.add_argument('--offline', action='store_true', help='disable collection and live import on this computer')
     parser.add_argument('--state-dir', type=Path, default=Path(os.environ.get(
         'XDG_STATE_HOME', Path.home() / '.local/state')) / 'ghost-intelligence')
     parser.add_argument('--ollama', dest='ollama', action=argparse.BooleanOptionalAction, default=True,
@@ -415,7 +486,15 @@ def main():
                 raise ValueError('Суммарный предел в 3000 административных записей.')
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    state = State(args.state_dir, reports.values(), LocalOllama() if args.ollama else None)
+    if args.offline and args.report:
+        parser.error('Для --offline используйте --archive, а не --report.')
+    state = State(args.state_dir, reports.values(), LocalOllama() if args.ollama else None, offline=args.offline)
+    try:
+        for path in args.archive:
+            entry = state.studies.add_path(path)
+            print(f'Архив импортирован: {entry["title"]} · {len(entry["frames"])} снимков.', flush=True)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        parser.error(str(error))
     try:
         with Server(args.port, state) as server:
             print(f'GHOST Intelligence http://127.0.0.1:{server.server_port}/', flush=True)

@@ -139,7 +139,7 @@ def enrich(report, by_evidence, sid, snapshot):
     tunnels = [row for row in evidence.values() if row['kind'] == 'tunnel']
     local_apis = [row for row in evidence.values() if row['kind'] == 'application_api']
     signatures = {prefix for node in nodes for address in node['macs'] if (prefix := eligible_oui(address))}
-    database, vendors = oui_matches(signatures) if signatures else (None, {})
+    database, vendors = oui_matches(signatures) if signatures and not snapshot.get('portable') else (None, {})
     for node in nodes:
         rows = [evidence[ref] for ref in node['evidence']]
         manufacturers = {row['vendor'] for row in rows if row.get('vendor')}
@@ -196,7 +196,8 @@ def enrich(report, by_evidence, sid, snapshot):
     count = report['counts']['known']
     sections = [
         {'id': 'overview', 'title': 'Краткое заключение', 'text': f'В общей выборке различимо узлов: {count}. '
-         f'Источники этого Linux описывают {known} из них. Охват всей сети остаётся неизвестным.',
+         + ('Источники Linux в архиве' if snapshot.get('portable') else 'Источники этого Linux')
+         + f' описывают {known} из них. Охват всей сети остаётся неизвестным.',
          'evidence': counts['local']['evidence']},
         {'id': 'devices', 'title': 'Обнаруженные устройства',
          'text': f'Клиенты по отчётам маршрутизатора: {count_text("router")}. Подтверждена действующая аренда: '

@@ -130,7 +130,9 @@ def mdns_endpoints(scopes):
                 yield address, dev, service, host, port
 
 
-def collect():
+def collect(run=None, read_file=None):
+    run = run or command
+    read_file = read_file or read
     facts = []
     sources = set()
 
@@ -141,7 +143,7 @@ def collect():
                           via=str(via), time=stamp(), confidence=confidence))
 
     def json_command(args):
-        raw, reason = command(args)
+        raw, reason = run(args)
         source = ' '.join(args)
         if raw is not None:
             try:
@@ -158,10 +160,10 @@ def collect():
         add('address', 'Interface addresses', source, reason + '; fallback only covers IPv6', confidence='unknown')
         add('interface', 'Interfaces', source, reason + '; sysfs fallback below', confidence='unknown')
         for path in sorted(Path('/sys/class/net').glob('*')):
-            state = read(path / 'operstate')
+            state = read_file(path / 'operstate')
             if state is not None:
                 add('interface', path.name, '/sys/class/net/*/operstate', state.strip())
-        for line in (read('/proc/net/if_inet6') or '').splitlines():
+        for line in (read_file('/proc/net/if_inet6') or '').splitlines():
             cols = line.split()
             if len(cols) != 6:
                 continue
@@ -183,7 +185,7 @@ def collect():
         routes, source, reason = json_command(['ip', family, '-j', 'route', 'show', 'table', 'all'])
         if routes is None:
             add('route', family + ' route tables', source, reason + '; proc fallback has no table IDs', confidence='unknown')
-            raw = read(fallback)
+            raw = read_file(fallback)
             if raw is not None:
                 sources.add(('route', fallback))
             else:
@@ -223,7 +225,7 @@ def collect():
     neighbors, source, reason = json_command(['ip', '-j', 'neigh'])
     if neighbors is None:
         add('neighbor', 'Kernel neighbor table', source, reason + '; no IPv6/NUD fallback', confidence='unknown')
-        raw = read('/proc/net/arp')
+        raw = read_file('/proc/net/arp')
         if raw is not None:
             sources.add(('neighbor', '/proc/net/arp'))
         for line in (raw or '').splitlines()[1:]:
@@ -253,7 +255,7 @@ def collect():
     by_address = {(f['entity'], f['via']) for f in facts if f['kind'] == 'neighbor' and f['via']}
     aliases = {}
     if by_address:
-        for line in (read('/etc/hosts') or '').splitlines():
+        for line in (read_file('/etc/hosts') or '').splitlines():
             chips = line.split('#', 1)[0].split()
             if len(chips) > 1 and len(chips[1]) <= 63 and all(c.isascii() and (c.isalnum() or c in '.-_') for c in chips[1]):
                 aliases.setdefault(chips[0], chips[1])
@@ -287,7 +289,7 @@ def collect():
 
 
     resolv = '/etc/resolv.conf'
-    raw = read(resolv)
+    raw = read_file(resolv)
     options = [line.split('#', 1)[0].split() for line in (raw or '').splitlines()]
     dns = [part for part in options if len(part) >= 2 and part[0] in ('nameserver', 'search', 'domain')]
     for key, *value in dns:
@@ -296,7 +298,7 @@ def collect():
         add('dns', 'Resolver', resolv, 'No readable resolver entries', confidence='unknown')
 
     args = ['nmcli', '-t', '--escape', 'no', '-f', 'GENERAL.DEVICE,IP4.DNS,IP6.DNS,DHCP4.OPTION,DHCP6.OPTION', 'device', 'show']
-    raw, reason = command(args)
+    raw, reason = run(args)
     source = ' '.join(args)
     dev = ''
     dhcp_count = 0
@@ -318,14 +320,14 @@ def collect():
         lease_dir = Path('/run/systemd/netif/leases')
         devices = {}
         for path in Path('/sys/class/net').glob('*'):
-            index = (read(path / 'ifindex') or '').strip()
+            index = (read_file(path / 'ifindex') or '').strip()
             if index:
                 devices[index] = path.name
         lease_count = 0
         for path in sorted(lease_dir.glob('[0-9]*')):
             if not path.name.isdecimal() or path.name not in devices:
                 continue
-            for line in (read(path) or '').splitlines():
+            for line in (read_file(path) or '').splitlines():
                 key, _, value = line.partition('=')
                 if value and key in {'ADDRESS', 'NETMASK', 'ROUTER', 'DNS', 'SERVER_ADDRESS', 'LIFETIME'}:
                     add('dhcp', key, str(path), value, devices[path.name])
@@ -334,7 +336,7 @@ def collect():
             add('dhcp', 'systemd-networkd leases', str(lease_dir), 'No readable IPv4 lease metadata', confidence='unknown')
 
     args = ['ss', '-H', '-lntu']
-    raw, reason = command(args)
+    raw, reason = run(args)
     source = ' '.join(args)
     if raw is not None:
         sources.add(('service', source))
@@ -348,7 +350,7 @@ def collect():
         add('service', 'Local sockets', source, reason + '; proc fallback below', confidence='unknown')
         for protocol in ('tcp', 'tcp6', 'udp', 'udp6'):
             source = f'/proc/net/{protocol}'
-            raw = read(source)
+            raw = read_file(source)
             if raw is None:
                 add('service', protocol, source, 'File unavailable', confidence='unknown')
             else:

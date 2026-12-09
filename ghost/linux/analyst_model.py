@@ -50,6 +50,8 @@ IPv6, UDP и сокеты, если они перечислены в данны�
 По привязке прокси нельзя установить NAT. Привязка IPv6 с wildcard может принимать IPv4
 в зависимости от настроек. При сравнении IPv4 и IPv6 разделяй привязку и поддержку протокола.
 Слушающий сокет не подтверждает передачу пакетов, перехват трафика или связь между приложениями.
+archive означает сохранённые наблюдения. Не описывай их как состояние нынешней сети.
+Сводка серии охватывает историю записи, а подробные факты относятся к выбранному снимку.
 Без снимка или при пробеле скажи, что известно, чего не хватает и почему. Не выдумывай refs.
 Предлагай пассивные проверки и разрешённые административные источники. Не предлагай перехват,
 активное сканирование, эксплуатацию, скрытые действия или подбор паролей.
@@ -208,6 +210,8 @@ def make_context(report, question, previous=None, options=None, history=()):
             break
     if not report:
         return packet, {}
+    if report.get('archive'):
+        packet['archive'] = True
     deep = report.get('deep', {})
     if deep:
         packet['privacy'] = 'own' if own else 'masked'
@@ -223,9 +227,25 @@ def make_context(report, question, previous=None, options=None, history=()):
         return ', '.join(safe[:3]) or aliases.get(ident, 'Узел')
 
     queue = []
+    keywords = {
+        'dns': ('dns', 'резолвер', 'имена'), 'neighbor': ('arp', 'ndp', 'сосед', 'кэш'),
+        'link': ('маршрут', 'топологи', 'физическ', 'связ'), 'gateway': ('шлюз', 'маршрут'),
+        'service_group': ('сокет', 'служб', 'прокси', 'ollama', 'процесс'),
+        'socket_summary': ('порт', 'сокет', 'служб'), 'dhcp': ('dhcp', 'аренд'),
+        'tunnel': ('vpn', 'туннел', 'vlan', 'виртуальн'),
+        'interface_profile': ('mtu', 'интерфейс', 'скорост', 'счётчик', 'vlan', 'vpn', 'байт'),
+        'firewall': ('firewall', 'файрвол', 'фильтр', 'блокир', 'ограничен', 'nft', 'iptables', 'nat'),
+        'network_policy': ('политик', 'маршрут', 'интерфейс'),
+        'proxy': ('proxy', 'прокси', 'pac'),
+        'diagnostics': ('доступ', 'блокир', 'timeout', 'тайм-аут', 'tls', 'http'),
+        'veyon': ('veyon', 'удалён', 'удален', 'master', 'аутентификац'),
+    }
+    lower = original.casefold()
+    relevant = {kind for kind, terms in keywords.items() if any(term in lower for term in terms)}
 
     def add(kind, title, data, refs=(), priority=3):
-        queue.append((priority, {'kind': kind, **data}, title, list(dict.fromkeys(refs))[:12]))
+        rank = max(1, priority - 2) if kind in relevant and priority > 1 else priority
+        queue.append((rank, {'kind': kind, **data}, title, list(dict.fromkeys(refs))[:12]))
 
     counts = report['counts']
     quantities = {k: counts[k] for k in ('known', 'unresolved', 'unknown_roles')}
@@ -242,6 +262,35 @@ def make_context(report, question, previous=None, options=None, history=()):
     add('coverage', '\n'.join(f'{COUNTS[key]}: {value}' for key, value in quantities.items()),
         {**quantities, 'observed_kinds': observed_kinds, **observed},
         [row['id'] for row in records.values()][:8], 0)
+    if report.get('series'):
+        series = report['series']
+        add('series', f"Снимков в исследовании: {series['frames']}. История относится к наблюдаемым источникам.",
+            {key: value for key, value in series.items() if key != 'evidence'}, series['evidence'], 0)
+    if report.get('policies'):
+        safe = {'mechanism', 'type', 'family', 'hook', 'policy', 'action', 'mode', 'implementation',
+                'component', 'installed', 'status', 'authentication', 'access', 'localhost_only', 'multi_session',
+                'port', 'protocol', 'stage', 'result', 'path', 'code', 'signal', 'target_id', 'pac_present',
+                'proxy_present', 'interface_type', 'confidence', 'limitations', 'category', 'reason', 'check', 'passed',
+                'features', 'disabled_feature_count'}
+        for category, group in report['policies'].items():
+            refs = group['refs']
+            add(category, f"{group['title']} · записей {group['count']}. " + group['guidance'],
+                {'records': group['count']}, refs[:6], 2)
+            for ref in refs[:(18 if category in relevant else 4)]:
+                row = records[ref]
+                fields = {key: value for key, value in row.items() if key in safe}
+                constraints = [{key: value for key, value in item.items()
+                                if key not in ('value', 'values')
+                                or item['field'] in ('protocol', 'source_port', 'destination_port', 'state')}
+                               for item in row.get('conditions', ())[:12]]
+                if constraints:
+                    fields['conditions'] = constraints
+                title = group['title'] + ' · ' + ' · '.join(f'{key}={value}' for key, value in fields.items())
+                add(category, title, fields, [ref], 3)
+        if binding := report.get('veyon_binding'):
+            add('veyon', 'Сопоставление настроенного порта Veyon с локальными TCP-привязками. '
+                'Совпадение номера порта само по себе не подтверждает владельца сокета.',
+                {'port': binding['port'], 'binding_observed': binding['binding_observed']}, binding['refs'], 2)
     for index, row in enumerate(counts.get('active_by_source', ()), 1):
         add('active_clients', f"Активных клиентов в последнем отчёте источника {index}: {row['nodes']}",
             {'report_number': index, 'active': row['nodes'], 'rows': row['rows']}, row.get('evidence', []), 4)
@@ -280,6 +329,27 @@ def make_context(report, question, previous=None, options=None, history=()):
             add('service_group', item['application'] + ' · локальный API ответил при поиске моделей',
                 {'application': item['category'], 'purpose_basis': 'confirmed_local_loopback_api',
                  'owner_observed': False}, [ref], 1)
+        profiles = {}
+        for ref in deep.get('interface_rows', []):
+            item = records[ref]
+            scope = item['scope']
+            values, refs = profiles.setdefault(scope, ({}, []))
+            link_type = item.get('topic')
+            if link_type in ('wireguard', 'tun', 'tap', 'bridge', 'vlan', 'loopback', 'ether', 'veth', 'dummy',
+                             'bond', 'macvlan', 'vxlan', 'gre', 'sit'):
+                values['type'] = link_type
+            for name in ('mtu', 'speed_mbps', 'carrier', 'vlan', 'rx_bytes', 'tx_bytes',
+                         'rx_packets', 'tx_packets', 'rx_errors', 'tx_errors', 'rx_dropped', 'tx_dropped'):
+                if type(item.get(name)) is int:
+                    values[name] = item[name]
+            if item.get('state') in ('UP', 'DOWN', 'UNKNOWN', 'up', 'down', 'unknown'):
+                values['state'] = item['state'].lower()
+            refs.append(ref)
+        for index, (values, refs) in enumerate(profiles.values(), 1):
+            known = {key: value for key, value in values.items() if key in ('type', 'state', 'mtu', 'speed_mbps', 'vlan')}
+            description = ', '.join(f'{key}={value}' for key, value in known.items())
+            add('interface_profile', f'Интерфейс {index}' + (' · ' + description if description else ''),
+                {'interface_number': index, **values}, refs, 3)
     for node in current:
         ident = node['id']
         roles = [{'role': value['role'], 'basis': value['confidence']} for value in node['roles']]

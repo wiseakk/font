@@ -63,8 +63,8 @@ def endpoint(value):
     return address, int(port), reach, interface
 
 
-def sockets(raw):
-    for line in raw.splitlines()[:2400]:
+def sockets(raw, limit=2400):
+    for line in raw.splitlines()[:limit]:
         fields = line.split(None, 6)
         if len(fields) < 6 or fields[0] not in ('tcp', 'tcp6', 'udp', 'udp6'):
             continue
@@ -75,12 +75,12 @@ def sockets(raw):
         yield fields[0][:3], bind, sorted(owners)
 
 
-def service_observations(snapshot, run):
+def service_observations(snapshot, run, limit=2400):
     raw, reason = run(SS)
     at = snapshot['time']
     source = ' '.join(SS)
     if raw is not None:
-        incoming = list(sockets(raw))
+        incoming = sockets(raw, limit)
     else:
         incoming = []
         for f in snapshot.get('facts', []):
@@ -123,8 +123,8 @@ def service_observations(snapshot, run):
     return groups + statuses
 
 
-def bridge_observations(raw, at):
-    for item in raw[:1600]:
+def bridge_observations(raw, at, limit=1600):
+    for item in raw[:limit]:
         if not isinstance(item, dict):
             continue
         address = mac(item.get('mac'))
@@ -142,13 +142,13 @@ def bridge_observations(raw, at):
             yield observation('linux_fdb', 'bridge -j fdb show', at, master, {'mac': address, 'port': port})
 
 
-def lldp_observations(raw, at):
+def lldp_observations(raw, at, limit=256):
     # lldpcli JSON groups interfaces and chassis under their display names.
     root = raw.get('lldp', {}) if isinstance(raw, dict) else {}
     entries = root.get('interface', []) if isinstance(root, dict) else []
     if isinstance(entries, dict):
         entries = [entries]
-    for group in entries[:256] if isinstance(entries, list) else ():
+    for group in entries[:limit] if isinstance(entries, list) else ():
         if not isinstance(group, dict):
             continue
         for local_port, value in group.items():
@@ -181,8 +181,8 @@ def lldp_observations(raw, at):
                                    'port': local_port, 'peer_port': remote})
 
 
-def dnsmasq_observations(raw, at, source):
-    for line in raw.splitlines()[:1500]:
+def dnsmasq_observations(raw, at, source, limit=1500):
+    for line in raw.splitlines()[:limit]:
         fields = line.split()
         if len(fields) < 4:
             continue
@@ -201,9 +201,9 @@ def dnsmasq_observations(raw, at, source):
                           'lease_indefinite': expiry == '0'})
 
 
-def deepen(snapshot, run=command, read_file=read):
+def deepen(snapshot, run=command, read_file=read, complete=False):
     at = snapshot['time']
-    observations = service_observations(snapshot, run)
+    observations = service_observations(snapshot, run, None if complete else 2400)
     for args, topic, parser, expected in [
         (['bridge', '-j', 'fdb', 'show'], 'bridge_fdb', bridge_observations, list),
         (['lldpcli', '-f', 'json', 'show', 'neighbors'], 'local_lldp', lldp_observations, dict),
@@ -223,22 +223,34 @@ def deepen(snapshot, run=command, read_file=read):
                             {'topic': topic, 'status': 'available' if available else 'unavailable',
                              'detail': 'Источник прочитан.' if available else reason}))
         if available and parser:
-            observations.extend(parser(result, at))
+            observations.extend(parser(result, at, limit=None) if complete else parser(result, at))
         elif available:
-            for row in result[:256]:
+            for row in result[:None if complete else 256]:
                 if not isinstance(row, dict):
                     continue
                 info = row.get('linkinfo', {})
                 link_type = info.get('info_kind', '') if isinstance(info, dict) else ''
-                if link_type in TUNNELS and (interface := scope('if:' + clean(row.get('ifname'), 46))):
+                if not row.get('ifname') or not (interface := scope('if:' + clean(row.get('ifname'), 46))):
+                    continue
+                if link_type in TUNNELS:
                     observations.append(observation('tunnel', ' '.join(args), at, interface, {'topic': link_type}))
+                if complete:
+                    data = info.get('info_data') if isinstance(info, dict) else None
+                    vlan = data.get('id') if link_type == 'vlan' and isinstance(data, dict) else None
+                    fields = {'topic': link_type or clean(row.get('link_type'), 30), 'ifindex': row.get('ifindex'),
+                              'mtu': row.get('mtu'), 'state': clean(row.get('operstate'), 18),
+                              'parent': clean(row.get('link'), 36), 'master': clean(row.get('master'), 36)}
+                    if type(vlan) is int and 0 <= vlan <= 4094:
+                        fields['vlan'] = vlan
+                    observations.append(observation('link_metadata', ' '.join(args), at, interface,
+                        {key: value for key, value in fields.items() if isinstance(value, (str, int)) and value != ''}))
     sources = ('/var/lib/misc/dnsmasq.leases', '/var/lib/dnsmasq/dnsmasq.leases')
     raw, path = next(((raw, path) for path in sources if (raw := read_file(Path(path))) is not None), (None, 'dnsmasq'))
     observations.append(observation('source_status', path, at, 'local-dnsmasq', {'topic': 'local_dhcp',
                         'status': 'available' if raw is not None else 'unavailable',
                         'detail': 'Прочитан локальный файл аренд.' if raw is not None else 'Читаемый файл аренд dnsmasq не найден.'}))
     if raw is not None:
-        observations.extend(dnsmasq_observations(raw, at, path))
+        observations.extend(dnsmasq_observations(raw, at, path, None if complete else 1500))
     return {**snapshot, 'deep_observations': observations}
 
 

@@ -18,7 +18,7 @@ const SOURCE = {self: "Локальный сборщик", self_address: "Адр
   prefix: "Подсеть по префиксу", local_service: "Сокет Linux", dns: "Настройка DNS",
   advertisement: "Объявление службы", unavailable: "Недоступный источник", service_group: "Привязки приложения",
   linux_fdb: "Локальная таблица моста", linux_lldp: "Локальный LLDP", tunnel: "Тип интерфейса Linux",
-  source_status: "Состояние источника", application_api: "Ответ API приложения"};
+  source_status: "Состояние источника", application_api: "Ответ API приложения", archive_timeline: "История архива"};
 const ICON = {
   self: "M3 5h18v12H3z M9 21h6m-3-4v4", gateway:"M4 13h16v6H4z M7 16h.1m3 0h.1 M7 13V5m10 8V5",
   switch:"M3 7h18v10H3z M6 13h2m3 0h2m3 0h2", ap:"M12 19h.1 M8 15a6 6 0 0 1 8 0 M4 11a11 11 0 0 1 16 0",
@@ -28,6 +28,10 @@ const ICON = {
   segment:"m12 4 9 5-9 5-9-5zm-9 9 9 5 9-5"
 };
 let section = "report", report = null, saved = [], modelList = [], imported = 0;
+let liveReport = null, offlineOnly = false, studies = [], currentStudy = "", currentFrame = 0;
+let selectingStudy = false, studyError = "", archivePrior = "", rawView = null;
+let studyWindow = "study", stateReady = false;
+let pendingArchiveFile = null, uploadingStudy = false;
 let busy = false, importMessage = "", stateMessage = "", modelMessage = "", comparison = null, comparisonId = "";
 let graphRole = "", search = "", selected = "", camera = null;
 let taskId = "", thread = [], waiting = false, priorId = "";
@@ -89,7 +93,7 @@ function go(next) {
   section = next;
   scroll.scrollTop = 0;
   render();
-  if (next === "data" || next === "chat") refreshSaved();
+  if ((next === "data" || next === "chat") && !offlineOnly && !currentStudy) refreshSaved();
   if (next === "chat" && !modelsChecked) updateModels();
 }
 function textTime(value) {
@@ -143,6 +147,7 @@ async function analyze() {
   render();
   try {
     report = await request("analyze", {});
+    liveReport = report;
     stateMessage = "Отчёт обновлён.";
     comparison = null;
   } catch (error) { stateMessage = error.message; }
@@ -218,20 +223,27 @@ function summary() {
   return first;
 }
 function renderReport() {
-  const heading = headline("Анализ инфраструктуры", "Объедините локальные наблюдения и отчёты администратора в одну карту.");
-  const main = button(busy ? "Анализ выполняется…" : "Анализировать сеть", analyze, "primary");
-  main.disabled = busy;
+  const heading = headline("Анализ инфраструктуры", currentStudy || offlineOnly
+    ? "Разберите сохранённые наблюдения по снимку, карте и отчёту."
+    : "Объедините локальные наблюдения и отчёты администратора в одну карту.");
   const actions = el("div", "", "actions");
-  actions.append(main, button("Задать вопрос", () => go("chat")));
+  if (!currentStudy && !offlineOnly) {
+    const main = button(busy ? "Анализ выполняется…" : "Анализировать сеть", analyze, "primary");
+    main.disabled = busy || selectingStudy || !stateReady;
+    actions.append(main);
+  }
+  actions.append(button("Задать вопрос", () => go("chat")));
   heading.append(actions);
   out.append(heading);
+  if (studies.length || offlineOnly || currentStudy) out.append(researchPicker());
   if (stateMessage) {
     const note = el("p", stateMessage, "muted"); note.setAttribute("role", "status"); out.append(note);
   }
   if (!report) {
-    const start = panel("Источники для первого анализа");
-    start.append(el("p", "Начните с пассивных наблюдений Linux или добавьте разрешённые отчёты DHCP, LLDP и сетевого инвентаря."));
-    start.append(button("Добавить отчёт", () => go("data")));
+    const start = panel(offlineOnly ? "Откройте сохранённую сеть" : "Источники для первого анализа");
+    start.append(el("p", offlineOnly ? "Импортируйте архив .ghost, созданный Collector. Исходная сеть для анализа не нужна."
+      : "Начните с пассивных наблюдений Linux или откройте архив Collector."));
+    start.append(button(offlineOnly ? "Импортировать архив" : "Данные и архивы", () => go("data")));
     out.append(start);
     return;
   }
@@ -274,12 +286,12 @@ function renderReport() {
 }
 function renderDeepReport(deep) {
   const block = panel("Охват исследования");
-  block.append(el("small", `Снимок Linux · ${textTime(report.time)}`));
+  block.append(el("small", `${report.archive ? "Сохранённый снимок" : "Снимок Linux"} · ${textTime(report.time)}`));
   const counts = el("dl", "", "coverage-counts");
   for (const [key, label, present, note] of [
     ["local", "Узлы, известные Linux", true, "Компьютер, настроенный шлюз и различимые узлы из локальных источников"],
     ["router", "Клиенты маршрутизатора", deep.availability.router, "Клиенты из последнего отчёта каждого источника"],
-    ["lease", "Действующая DHCP-аренда", deep.availability.lease, "Срок был действующим на момент анализа"],
+    ["lease", "Действующая DHCP-аренда", deep.availability.lease, "Срок был действующим на момент снимка"],
     ["active", "Недавняя подтверждённая активность", deep.availability.active, "REACHABLE в Linux или недавняя ассоциация с AP"],
     ["unidentified", "Неидентифицированные записи", true, "Вне числа самостоятельных узлов"]
   ]) {
@@ -320,6 +332,8 @@ function renderDeepReport(deep) {
     contextDevice = ""; go("chat");
   }));
   out.append(conclusion, servicePanel(deep), roleList());
+  if (report.policies) out.append(policyPanels());
+  if (report.archive) out.append(archiveInterfaces(deep));
   if (report.conflicts.length) {
     const conflicts = panel("Что требует сверки");
     for (const item of report.conflicts.slice(0, 20)) conflicts.append(el("p", `${item.scope} · ${item.value} · ${item.text}`));
@@ -337,7 +351,18 @@ function servicePanel(deep) {
     list.append(el("p", app.application), el("small", app.detail), proofGroup([ref], report.evidence, "Ответ локального API"));
   }
   if (!groups.length) list.append(el("p", "Слушающие привязки не обнаружены в доступных источниках."));
-  for (const app of groups.slice(0, 80)) {
+  const search = el("input");
+  search.placeholder = "Процесс, адрес или порт";
+  search.setAttribute("aria-label", "Поиск службы");
+  const results = el("div");
+  let pageSize = 25;
+  function draw() {
+    results.replaceChildren();
+    const query = search.value.trim().toLowerCase();
+    const visible = groups.filter(app => !query || [app.process, app.application, ...app.binds.flatMap(bind =>
+      [bind.protocol, bind.address, String(bind.port)])].some(value => value.toLowerCase().includes(query)));
+    if (!visible.length && query) results.append(el("p", "По запросу ничего не найдено."));
+    for (const app of visible.slice(0, pageSize)) {
     const bindingCount = app.binds.length;
     const bindingLabel = new Intl.PluralRules("ru").select(bindingCount);
     const bindingWord = {one: "привязка", few: "привязки", many: "привязок", other: "привязок"}[bindingLabel];
@@ -350,9 +375,16 @@ function servicePanel(deep) {
         el("small", `${meaning}${bind.port_hint ? " · Подсказка по порту: " + bind.port_hint : ""}`));
     }
     if (app.binds.length > 80) group.append(el("small", "Показаны первые 80 привязок."));
-    list.append(group);
+      results.append(group);
+    }
+    if (visible.length > pageSize) results.append(button(`Показать ещё · ${visible.length - pageSize}`, () => {
+      pageSize += 25; draw();
+    }));
   }
-  if (groups.length > 80) list.append(el("p", `Показаны первые 80 групп из ${groups.length}.`, "muted"));
+  if (groups.length) {
+    search.addEventListener("input", () => { pageSize = 25; draw(); });
+    list.append(search, results); draw();
+  }
   return list;
 }
 function selectedCard(device) {
@@ -520,8 +552,37 @@ function mapView(target) {
     inspect.scrollIntoView({block: "nearest"});
   }));
 }
+function policyPanels() {
+  const wrap = el("div", "", "policy-observations");
+  for (const [kind, group] of Object.entries(report.policies)) {
+    const box = panel(group.title);
+    box.append(el("small", `${group.count} записей · ${textTime(report.time)}`), el("p", group.guidance));
+    box.append(proofGroup(group.refs, report.evidence));
+    box.append(button("Исходные записи категории", () => {
+      rawView = {category: kind, rows: [], offset: 0, total: 0, limit: 50};
+      go("data");
+      document.querySelector("#archive-raw")?.scrollIntoView();
+    }, "quiet"));
+    if (kind === "veyon") {
+      const guide = disclosure("Архитектура и проверка конфигурации");
+      guide.append(el("p", "Master → аутентификация → Veyon Server → правила доступа → разрешённая функция"));
+      for (const item of report.veyon_reference || []) {
+        const link = el("a", item.title);
+        link.href = item.url; link.target = "_blank"; link.rel = "noopener noreferrer";
+        const section = el("section");
+        section.append(link, el("p", item.text));
+        guide.append(section);
+      }
+      box.append(guide);
+    }
+    wrap.append(box);
+  }
+  return wrap;
+}
+
 function renderMap() {
   out.append(headline("Карта сети", "Цвет и тип линии показывают, откуда взялась связь. Узел открывает доказательства."));
+  if (report?.archive) out.append(el("small", `Из архива · ${report.archive.title} · ${textTime(report.time)}`));
   if (!report) { out.append(button("Перейти к анализу", () => go("report"), "primary")); return; }
   const filters = el("div", "", "actions");
   const input = el("input");
@@ -540,6 +601,20 @@ function renderMap() {
   filters.append(input, select);
   out.append(filters, canvas);
   mapView(canvas);
+  if (report.policies) {
+    const local = panel("Политики в точке сбора");
+    for (const kind of ["firewall", "network_policy", "dns", "proxy", "veyon"]) {
+      const group = report.policies[kind];
+      local.append(proofGroup(group.refs, report.evidence, group.title));
+    }
+    if (report.veyon_binding) {
+      const binding = report.veyon_binding;
+      local.append(el("p", `Настройка Veyon · TCP ${binding.port} · ${binding.binding_observed
+        ? "видна привязка на этом порту" : "привязка в снимке отсутствует"}`),
+      proofGroup(binding.refs, report.evidence, "Основания сопоставления"));
+    }
+    out.append(local);
+  }
 }
 
 function modelPicker() {
@@ -556,7 +631,10 @@ async function updateModels() {
   try {
     const stack = await request("models");
     modelList = stack.models;
-    if (stack.report && stack.report.time === report?.time && stack.report.deep?.local_apis?.length) report = stack.report;
+    if (stack.report) {
+      liveReport = stack.report;
+      if (!currentStudy) report = liveReport;
+    }
     if (modelId === null || (modelId && !modelList.some(model => model.name === modelId)))
       modelId = modelList[0]?.name || null;
     modelMessage = stack.enabled
@@ -617,6 +695,7 @@ function importWizard() {
       const result = await request("import/commit", {token: data.token});
       imported = result.total;
       if (result.report) report = result.report;
+      if (result.report) liveReport = result.report;
       importPreview = null; importFile = null;
       importMessage = `Добавлено записей: ${result.added}. Дубликаты пропущены.`;
     } catch (error) { importMessage = error.message; }
@@ -691,8 +770,248 @@ function importWizard() {
   box.append(workspace);
   return box;
 }
+function studyPath(action, query = {}) {
+  const params = new URLSearchParams({frame: String(currentFrame), ...query});
+  return "studies/" + currentStudy + "/" + action + "?" + params;
+}
+
+async function changeStudy(id, frame) {
+  if (waiting || selectingStudy || busy) return;
+  const study = studies.find(item => item.id === id);
+  if (!study && offlineOnly) return;
+  studyError = "";
+  const number = study ? (frame === undefined ? study.frames.length - 1 : frame) : 0;
+  if ((study?.id || "") === currentStudy && number === currentFrame && report) { render(); return; }
+  selectingStudy = true;
+  render();
+  try {
+    let next = liveReport;
+    if (study) {
+      next = await request(`studies/${id}/report?frame=${number}`);
+      if (next.archive?.id !== id) throw Error("Получен отчёт другого исследования.");
+    }
+    currentStudy = study?.id || "";
+    currentFrame = number;
+    report = next;
+    thread = []; live = null; priorId = ""; contextDevice = "";
+    selected = ""; graphRole = ""; search = ""; camera = null;
+    rawView = null; comparison = null; archivePrior = "";
+    stateMessage = "";
+  } catch (error) { studyError = error.message; }
+  finally { selectingStudy = false; render(); }
+}
+
+function researchPicker() {
+  const bar = el("div", "", "study-controls");
+  const values = offlineOnly ? [["", "Выберите архив"]] : [["", "Текущая сеть Linux"]];
+  for (const study of studies) values.push([study.id, study.title]);
+  const chooser = optionPicker("Исследование", values, currentStudy, id => changeStudy(id));
+  chooser.disabled = waiting || selectingStudy || busy || uploadingStudy;
+  bar.append(labelled("Исследование", chooser));
+  const active = studies.find(study => study.id === currentStudy);
+  if (active) {
+    const snapshots = active.frames.map(frame => [String(frame.number), `${frame.number + 1} · ${textTime(frame.time)}`]);
+    const selector = optionPicker("Снимок исследования", snapshots, String(currentFrame),
+      value => changeStudy(active.id, Number(value)));
+    selector.disabled = chooser.disabled;
+    bar.append(labelled("Снимок", selector));
+    const privacy = active.identity.privacy === "masked" ? "Адреса заменены псевдонимами" : "Адреса из сохранённой выборки";
+    bar.append(el("small", `Из архива · ${privacy}`));
+  }
+  if (selectingStudy) bar.append(el("small", "Открываю исследование…"));
+  if (studyError) bar.append(el("p", studyError, "notice"));
+  return bar;
+}
+
+function studyManager() {
+  const box = panel("Исследования .ghost");
+  box.append(researchPicker());
+  const file = el("input");
+  file.type = "file"; file.accept = ".ghost";
+  const label = el("label", "", "upload-picker");
+  const name = el("span", pendingArchiveFile?.name || "Выбрать архив");
+  file.setAttribute("aria-label", "Архив .ghost");
+  file.addEventListener("change", () => {
+    pendingArchiveFile = file.files[0] || null;
+    name.textContent = pendingArchiveFile?.name || "Выбрать архив";
+  });
+  label.append(file, name);
+  const actions = el("div", "", "actions");
+  const upload = button("Импортировать архив", async () => {
+    const chosen = pendingArchiveFile;
+    if (!chosen) { studyError = "Выберите файл .ghost."; render(); return; }
+    uploadingStudy = true;
+    render();
+    try {
+      const response = await fetch("/api/studies/import", {method: "POST",
+        headers: {"X-Ghost-Intel": "1", "X-Ghost-Name": encodeURIComponent(chosen.name),
+          "Content-Type": "application/vnd.ghost.capture"}, body: chosen});
+      const result = await response.json();
+      if (!response.ok) throw Error(result.error || "Архив не прочитан.");
+      studies = (await request("studies")).studies;
+      pendingArchiveFile = null;
+      uploadingStudy = false;
+      await changeStudy(result.id);
+    } catch (error) { studyError = error.message; uploadingStudy = false; render(); }
+  }, "primary");
+  upload.disabled = waiting || busy || selectingStudy || uploadingStudy || !stateReady;
+  actions.append(label, upload);
+  box.append(actions);
+  if (studies.length > 1) {
+    const merge = disclosure("Объединить совместимые архивы");
+    const chosen = new Set();
+    for (const item of studies) {
+      const checkbox = el("input"); checkbox.type = "checkbox";
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) chosen.add(item.id); else chosen.delete(item.id);
+      });
+      const row = el("label", "", "study-option");
+      row.append(checkbox, el("span", `${item.title} · ${item.frames.length} снимков`));
+      merge.append(row);
+    }
+    const title = el("input");
+    title.placeholder = "Название объединённого исследования";
+    title.maxLength = 90;
+    merge.append(title, button("Объединить архивы", async () => {
+      try {
+        const merged = await request("studies/merge", {ids: [...chosen], title: title.value});
+        studies = (await request("studies")).studies;
+        await changeStudy(merged.id);
+      } catch (error) { studyError = error.message; render(); }
+    }));
+    box.append(merge);
+  }
+  return box;
+}
+
+function archiveInterfaces(deep) {
+  const box = panel("Интерфейсы из архива");
+  const grouped = new Map();
+  for (const ref of deep.interface_rows || []) {
+    const item = report.evidence[ref];
+    if (!grouped.has(item.scope)) grouped.set(item.scope, []);
+    grouped.get(item.scope).push(item);
+  }
+  for (const [scope, observations] of grouped) {
+    const group = disclosure(scope);
+    for (const observation of observations) {
+      const accepted = ["topic", "state", "carrier", "mtu", "speed_mbps", "master", "parent", "vlan",
+        "rx_bytes", "tx_bytes", "rx_packets", "tx_packets", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped"];
+      const values = accepted.filter(key => observation[key] !== undefined).map(key => key + "=" + observation[key]);
+      group.append(el("small", observation.source), el("p", values.join(" · "), "technical"));
+    }
+    box.append(group);
+  }
+  if (!grouped.size) box.append(el("p", "Типы, MTU и счётчики интерфейсов отсутствуют в этом снимке."));
+  return box;
+}
+
+function archiveData() {
+  const box = panel("Сохранённые наблюдения");
+  const study = studies.find(item => item.id === currentStudy);
+  if (!study) return box;
+  const links = el("div", "", "actions");
+  for (const [format, caption] of [["html", "Отчёт HTML"], ["md", "Отчёт Markdown"]]) {
+    const link = el("a", caption);
+    link.href = "/api/" + studyPath(format);
+    link.download = "ghost-report." + format;
+    links.append(link);
+  }
+  box.append(el("p", `Снимок ${currentFrame + 1} из ${study.frames.length} · ${textTime(report.time)}`), links);
+  if (study.frames.length > 1) {
+    const previous = optionPicker("Предыдущий снимок для сравнения",
+      [["", "Выберите снимок"], ...study.frames.filter(item => item.number !== currentFrame)
+        .map(item => [String(item.number), `${item.number + 1} · ${textTime(item.time)}`])], archivePrior,
+      value => { archivePrior = value; });
+    previous.disabled = selectingStudy || uploadingStudy;
+    const row = el("div", "", "actions");
+    const compareButton = button("Сравнить снимки", async () => {
+      const prior = previous.value;
+      if (prior === "") return;
+      archivePrior = prior;
+      const active = currentStudy, frame = currentFrame;
+      try {
+        const result = await request(studyPath("compare", {prior}));
+        if (active === currentStudy && frame === currentFrame) { comparison = result; render(); }
+      } catch (error) { studyError = error.message; render(); }
+    });
+    compareButton.disabled = previous.disabled;
+    row.append(previous, compareButton);
+    box.append(row);
+  }
+  if (comparison) {
+    box.append(el("p", comparison.coverage_changed ? "Охват источников изменился." : "Набор источников совпадает."));
+    for (const [key, caption] of [["only_current", "Только в текущей выборке"], ["only_previous", "Только в сохранённой"],
+      ["changed", "Изменились адреса или назначения"]]) {
+      const items = disclosure(`${caption} · ${comparison[key].length}`);
+      for (const id of comparison[key]) items.append(el("p", comparison.names[id] || id, "technical"));
+      box.append(items);
+    }
+  }
+  const sources = disclosure("Состояния источников в архиве");
+  for (const source of report.archive.source_status) {
+    const title = {available: "Доступен", empty: "Пуст", unavailable: "Недоступен", error: "Ошибка", not_provided: "Не предоставлен"}[source.status];
+    sources.append(el("p", `${source.source} · ${source.category} · ${title} · ${source.count} записей`),
+      el("small", `${textTime(source.time)}${source.reason ? " · " + source.reason : ""}`));
+  }
+  const limits = disclosure("Ограничения сбора");
+  for (const detail of report.archive.limits) limits.append(el("p", detail));
+  box.append(sources, limits, rawPanel());
+  return box;
+}
+
+function rawPanel() {
+  const box = panel("Исходные записи");
+  box.id = "archive-raw";
+  const input = el("input");
+  input.setAttribute("aria-label", "Поиск исходного наблюдения");
+  input.placeholder = "Найти адрес, интерфейс или источник";
+  input.value = rawView?.term || "";
+  const fixed = [["", "Все наблюдения снимка"], ["administrative", "Административные отчёты"],
+    ["changes", "История изменений"], ["sources", "Состояния источников"]];
+  const available = [...new Set([...(rawView?.categories || []), ...Object.keys(report.policies || {})])];
+  const kinds = available.map(kind => [kind, report.policies?.[kind]?.title || kind]);
+  const select = optionPicker("Категория исходных записей", fixed.concat(kinds), rawView?.category || "", () => {});
+  async function load(offset = 0) {
+    const active = currentStudy, frame = currentFrame;
+    try {
+      const result = await request(studyPath("raw", {offset, category: select.value, q: input.value}));
+      if (active === currentStudy && frame === currentFrame) {
+        rawView = {...result, term: input.value, category: select.value};
+        render();
+      }
+    } catch (error) { studyError = error.message; render(); }
+  }
+  const filters = el("div", "", "actions");
+  filters.append(input, select, button("Показать записи", () => load()));
+  box.append(filters);
+  if (rawView) {
+    const text = rawView.rows.length
+      ? `${rawView.offset + 1}–${rawView.offset + rawView.rows.length} из ${rawView.total}`
+      : "Записей по выбранному фильтру нет.";
+    box.append(el("small", text));
+    for (const row of rawView.rows) {
+      const evidence = disclosure(row.entity || row.kind || row.category || row.type || row.stage ||
+        `${row.before} → ${row.after}`);
+      evidence.append(el("pre", JSON.stringify(row, null, 2), "technical archive-json"));
+      box.append(evidence);
+    }
+    const pages = el("div", "", "actions");
+    if (rawView.offset) pages.append(button("Назад", () => load(Math.max(0, rawView.offset - rawView.limit))));
+    if (rawView.offset + rawView.limit < rawView.total) pages.append(button("Далее", () => load(rawView.offset + rawView.limit)));
+    box.append(pages);
+  }
+  return box;
+}
+
 function renderData() {
   out.append(headline("Данные и настройки", "Добавьте разрешённые отчёты, сохраните выборку и настройте локальную модель."));
+  out.append(studyManager());
+  if (currentStudy && report?.archive) {
+    out.append(archiveData());
+    return;
+  }
+  if (offlineOnly) return;
   const forms = el("div", "", "intel-grid");
   const files = importWizard();
   const settings = panel("Локальная модель");
@@ -854,8 +1173,11 @@ async function ask(retry = false) {
   render();
   scroll.scrollTop = scroll.scrollHeight;
   try {
-    const data = await request("ask", {question, model: modelId || "", prior: priorId, history,
-      settings: {context: contextTokens, length: responseTokens, privacy, device: contextDevice}});
+    const data = await request("ask", {question, model: modelId || "", prior: currentStudy ? "" : priorId, history,
+      research: currentStudy || null, frame: currentFrame,
+      prior_frame: currentStudy && archivePrior !== "" ? Number(archivePrior) : null,
+      settings: {context: contextTokens, length: responseTokens, privacy, device: contextDevice,
+        window: currentStudy && !contextDevice ? studyWindow : "frame"}});
     taskId = data.id;
     if (section === "chat") render();
     pollAnswer(taskId, 0, context);
@@ -920,19 +1242,38 @@ function renderChat() {
   out.append(headline("Аналитик GHOST", "Разберите свою сеть или задайте общий вопрос о сетевых технологиях."));
   const controls = panel("", "chat-context");
   const primary = el("div", "", "chat-settings");
-  const devices = [["", "Вся выборка"], ...(report?.devices || []).map(device =>
+  const allDevices = report?.devices || [];
+  const visibleDevices = allDevices.slice(0, 120);
+  const selectedDevice = allDevices.find(device => device.id === contextDevice);
+  if (selectedDevice && !visibleDevices.includes(selectedDevice)) visibleDevices.push(selectedDevice);
+  const devices = [["", "Вся выборка"], ...visibleDevices.map(device =>
     [device.id, [device.label, ...device.addresses.slice(0, 1).filter(ip => ip !== device.label)].join(" · ")])];
   if (!devices.some(([id]) => id === contextDevice)) contextDevice = "";
   primary.append(labelled("Модель", modelPicker()),
     labelled("Устройство", optionPicker("Устройство", devices, contextDevice, value => { contextDevice = value; })),
     button("Найти модели", updateModels));
+  if (allDevices.length > 120) primary.append(button("Найти устройство на карте", () => go("map")));
+  if (currentStudy) {
+    primary.append(labelled("Охват ответа", optionPicker("Охват ответа", [["study", "Всё исследование"],
+      ["frame", "Текущий снимок"]], studyWindow, value => { studyWindow = value; })));
+    controls.append(el("small", `Источники из архива · ${report.archive.title} · ${textTime(report.time)}`));
+  }
   controls.append(primary);
-  if (!report) controls.append(button("Собрать снимок сети", () => go("report"), "quiet"));
+  if (!report) controls.append(button(offlineOnly ? "Открыть архив" : "Собрать снимок сети",
+    () => go(offlineOnly ? "data" : "report"), "quiet"));
   if (modelMessage) controls.append(el("small", modelMessage, "muted"));
   const extra = disclosure("Контекст, приватность и длина");
   const options = el("div", "", "chat-settings");
-  const prior = snapshotPicker(); prior.value = priorId; prior.disabled = !report;
-  prior.addEventListener("change", () => { priorId = prior.value; });
+  const selectedArchive = studies.find(item => item.id === currentStudy);
+  const prior = selectedArchive ? optionPicker("Снимок для сравнения",
+    [["", "Без сравнения"], ...selectedArchive.frames.filter(item => item.number !== currentFrame)
+      .map(item => [String(item.number), `${item.number + 1} · ${textTime(item.time)}`])], archivePrior,
+    value => { archivePrior = value; }) : snapshotPicker();
+  if (!selectedArchive) {
+    prior.value = priorId;
+    prior.addEventListener("change", () => { priorId = prior.value; });
+  }
+  prior.disabled = !report;
   options.append(labelled("Снимок для сравнения", prior),
     labelled("Контекст", optionPicker("Размер контекста", [4096, 8192, 16384, 32768].map(n => [n, n + " токенов"]),
       contextTokens, value => {
@@ -999,7 +1340,10 @@ for (const tab of document.querySelectorAll("nav button")) {
 document.querySelector(".brand").addEventListener("click", () => go("report"));
 document.querySelector("#close-evidence").addEventListener("click", () => document.querySelector("#evidence-dialog").close());
 render();
-request("state").then(result => {
-  report = result.report; imported = result.imported;
-  render();
+Promise.all([request("state"), request("studies")]).then(async ([state, library]) => {
+  liveReport = state.report; report = liveReport; imported = state.imported;
+  offlineOnly = state.offline; studies = library.studies;
+  stateReady = true;
+  if (offlineOnly && studies.length) await changeStudy(studies[0].id);
+  else render();
 }).catch(error => { stateMessage = error.message; render(); });

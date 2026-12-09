@@ -4,6 +4,7 @@ __pycache__/
 *.py[cod]
 *.jsonl
 *.snapshot
+*.ghost
 .pio-core/
 firmware/data/Reaver-Regular.otf
 firmware/data/ap.key*
