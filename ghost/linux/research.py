@@ -11,7 +11,7 @@ import stat
 import tempfile
 import threading
 
-from ghost_archive import ADMIN, EVENTS, MAX_ARCHIVE, Capture, combine, timestamp
+from ghost_archive import ADMIN, EVENTS, MAX_ARCHIVE, Capture, combine, coverage_states, coverage_summary, socket_summary, timestamp
 from infrastructure import CERTAINTY, ROLES, analyze, clean, compare, observation
 from policy_view import attach, describe
 
@@ -142,7 +142,12 @@ class StudyStore:
         description = self.description(token, capture)
         report['archive'] = {'id': token, 'frame': frame, 'title': description['title'],
                              'identity': description['identity'], 'admin': len(admin),
-                             'limits': description['limits'], 'source_status': snapshot['source_status']}
+                             'limits': description['limits'], 'source_status': snapshot['source_status'],
+                             **coverage_summary(coverage_states(snapshot))}
+        sockets, owners = socket_summary(snapshot)
+        if sockets:
+            report['deep']['socket_counts'] = sockets
+            report['deep']['process_attribution'] = dict(owners)
         report['deep']['interface_rows'] = [row['id'] for row in report['evidence'].values()
                                             if row['kind'] in ('link_metadata', 'interface_statistics')]
         attach(report, snapshot)
@@ -227,6 +232,15 @@ def export_report(report, media):
                     ', '.join(f"{bind['protocol']} {bind['address']}:{bind['port']} ({bind['reach']})"
                               for bind in row['binds'])))
         for row in (report['evidence'][item] for item in deep['services'])]))
+    if sockets := deep.get('socket_counts'):
+        steps[-1][1].insert(0, f"Строк источника {sockets['source_rows']} · уникальных привязок "
+            f"{sockets['exported_bindings']} · исключено строк {sockets['excluded_rows']} "
+            f"(повторы {sockets['duplicates']}, неподдерживаемые {sockets['excluded_invalid']}, "
+            f"предел {sockets['excluded_limit']}).")
+    missing = archive.get('uncollected_categories', {})
+    if missing:
+        steps.append(('Категории без данных', [
+            f"{name} · {', '.join(states)}" for name, states in missing.items()]))
     steps.append(('Источники', [
         f"{row['source']} · {row['status']} · {row['time'] or 'время неизвестно'}"
         + (f" · {row['reason']}" if row.get('reason') else '') for row in sources]))

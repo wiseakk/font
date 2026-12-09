@@ -11,23 +11,25 @@ import select
 import subprocess
 import time
 
+from address_labels import IPV4_LITERAL, IPV4_SUFFIX, ipv4_label
+from nft_details import redact as redact_expression
 from ghost import collect
 from ghost_archive import utc
 from infrastructure import clean, observation
 from intelligence import field
-from local_sources import APPLICATIONS, deepen
+from local_sources import APPLICATIONS, OWNER_LABELS, SS, SS_BASIC, binding_key, deepen
 from network_sources import PolicySources
 
 MAX_SOURCE = 6 * 1024 * 1024
 IFACE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,40}\Z')
 MAC = re.compile(r'(?<![\da-f:])(?:[\da-f]{2}:){5}[\da-f]{2}(?![\da-f:])', re.I)
 ADDRESS = re.compile(r'(?<![\w:])(?:[0-9a-f]{0,4}:){2,}(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:/[0-9]{1,3})?(?!\w)'
-                     r'|(?<![\w:])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:/[0-9]{1,3})?(?!\w)'
+                     rf'|(?<![\w:]){IPV4_LITERAL}{IPV4_SUFFIX}(?!\w)'
                      r'|(?<![\w:])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,}(?:/[0-9]{1,3})?(?![\w:])', re.I)
 KINDS = {'route': 'route', 'address': 'address', 'segment': 'segment', 'interface': 'interface',
          'neighbor': 'neighbor', 'advertisement': 'advertisement', 'dns': 'dns', 'dhcp': 'dhcp',
          'service': 'service', 'vendor': 'vendor'}
-ADMIN_TOPICS = ('dhcp', 'router', 'switch', 'lldp', 'inventory')
+ADMIN_TOPICS = ('dhcp', 'router', 'switch', 'lldp', 'inventory', 'ap')
 COUNTERS = ('rx_bytes', 'tx_bytes', 'rx_packets', 'tx_packets', 'rx_errors', 'tx_errors', 'rx_dropped',
             'tx_dropped', 'rx_crc_errors', 'rx_frame_errors', 'collisions', 'multicast', 'tx_carrier_errors')
 SCOPED_NAME = re.compile(r'(if:)([A-Za-z0-9_.-]+)(.*)\Z')
@@ -37,8 +39,16 @@ class BoundedSources:
     def __init__(self, progress=None):
         self.progress = progress or (lambda _name: None)
         self.commands = {}
+        self.durations = {}
 
     def run(self, args):
+        started = time.monotonic()
+        try:
+            return self.run_bounded(args)
+        finally:
+            self.durations[' '.join(args)] = round((time.monotonic() - started) * 1000)
+
+    def run_bounded(self, args):
         tool = ' '.join(args)
         self.progress(tool)
         end = time.monotonic() + 4
@@ -70,14 +80,16 @@ class BoundedSources:
                                     return self.failure(tool, 'error', 'Ответ источника превышает 6 МиБ.')
                     if not streams:
                         code = process.wait(timeout=max(.01, end - time.monotonic()))
+                        denied = any(tag in errors.lower() for tag in (
+                            b'permission denied', b'operation not permitted', b'you must be root',
+                            b'access denied', b'not authorized'))
                         if code:
-                            error = errors.lower()
-                            if any(tag in error for tag in (b'permission denied', b'operation not permitted',
-                                                           b'you must be root', b'access denied', b'not authorized')):
+                            if denied:
                                 return self.failure(tool, 'unavailable', 'Недостаточно прав для чтения источника.')
                             return self.failure(tool, 'unavailable', f'Утилита завершилась с кодом {code}.')
                         self.commands[tool] = ('available' if output.strip() else 'empty', '')
-                        return output.decode('utf-8', 'replace'), ''
+                        note = 'Недостаточно прав для чтения части сведений.' if denied and args == SS else ''
+                        return output.decode('utf-8', 'replace'), note
                     return self.failure(tool, 'error', 'Источник не ответил за четыре секунды.')
                 finally:
                     if process.poll() is None:
@@ -95,11 +107,17 @@ class BoundedSources:
         return None, message
 
     def read(self, path):
+        started = time.monotonic()
         try:
             with open(path, 'rb') as file:
                 data = file.read(MAX_SOURCE + 1)
+        except PermissionError:
+            self.commands[str(path)] = ('unavailable', 'Недостаточно прав для чтения источника.')
+            return None
         except OSError:
             return None
+        finally:
+            self.durations[str(path)] = round((time.monotonic() - started) * 1000)
         if len(data) > MAX_SOURCE:
             self.commands[str(path)] = ('error', 'Ответ источника превышает 6 МиБ.')
             return None
@@ -151,11 +169,16 @@ def source_states(snapshot, commands):
             status, reason = 'empty', 'Источник прочитан, подходящих записей нет.'
         append(source, category, status, reason=reason)
     typed_counts = Counter(row['kind'] for row in snapshot['deep_observations'] if row['kind'] != 'source_status')
-    section_kinds = {'socket_attribution': ('service_group',), 'bridge_fdb': ('linux_fdb',),
+    section_kinds = {'bridge_fdb': ('linux_fdb',),
                      'local_lldp': ('linux_lldp',), 'local_dhcp': ('dhcp',), 'link_types': ('link_metadata',)}
     for row in snapshot['deep_observations']:
         if row['kind'] == 'source_status':
             category, source = row['topic'], row['source']
+            if category == 'socket_attribution':
+                owners = sum(group['kind'] == 'service_group' and group['confirmed_owner']
+                             for group in snapshot['deep_observations'])
+                append(source, category, row['status'], owners, row['detail'])
+                continue
             count = sum(typed_counts[key] for key in section_kinds.get(category, ()))
             status = row['status']
             reason = ''
@@ -171,13 +194,30 @@ def source_states(snapshot, commands):
     return list(sorted(out.values(), key=lambda row: (row['category'], row['source'])))
 
 
-def gather(progress=None, sources_factory=BoundedSources):
+def gather(progress=None, sources_factory=BoundedSources, maximal=False, session=None, journal_since=None):
     sources = sources_factory(progress)
-    snapshot = collect(sources.run, sources.read)
-    snapshot = deepen(snapshot, sources.run, sources.read, complete=True)
+    socket_reads = {}
+
+    def run(args):
+        if args in (SS, SS_BASIC):
+            key = tuple(args)
+            if key not in socket_reads:
+                socket_reads[key] = sources.run(args)
+            return socket_reads[key]
+        return sources.run(args)
+
+    snapshot = collect(run, sources.read, socket_args=SS)
+    snapshot = deepen(snapshot, run, sources.read, complete=True, read_basic=True)
     snapshot['deep_observations'].extend(interface_stats(snapshot['time'], sources.read))
     snapshot['source_status'] = source_states(snapshot, sources.commands)
-    snapshot['sections'] = PolicySources(sources, snapshot['time']).collect()
+    if maximal:
+        durations = getattr(sources, 'durations', {})
+        stats = next(row for row in snapshot['deep_observations'] if 'socket_counts' in row)
+        for row in snapshot['source_status']:
+            row['duration_ms'] = durations.get(row['source'], 0)
+            row['excluded'] = stats['socket_counts']['excluded_rows'] if row['source'] == stats['binding_source'] and row['category'] == 'service' else 0
+    own_uid = session['uid'] if session else os.getuid() if os.geteuid() != 0 else None
+    snapshot['sections'] = PolicySources(sources, snapshot['time'], maximal).collect(session, journal_since, own_uid)
     return snapshot
 
 
@@ -185,7 +225,7 @@ class Privacy:
     def __init__(self, key=None, remove_processes=False):
         self.key = key
         self.remove_processes = remove_processes
-        self.mask_id = self.token('identity', 'ghost-mask-v1', 24) if self.key else ''
+        self.mask_id = self.token('identity', 'ghost-mask-v2', 24) if self.key else ''
         self.address = lru_cache(maxsize=16384)(self.address)
 
     def token(self, domain, value, length=16):
@@ -216,12 +256,14 @@ class Privacy:
             material = bytes((size, bit)) + prefix.to_bytes(size // 8, 'big')
             random = hmac.digest(self.key, b'ip\0' + material, 'sha256')[0] & 1
             mapped = (mapped << 1) | (((value >> (size - bit - 1)) & 1) ^ random)
-        if '/' in token:
+        _, separator, suffix = token.partition('/')
+        if separator:
             bits = interface.network.prefixlen
             if address == interface.network.network_address:
                 mapped &= ((1 << bits) - 1) << (size - bits)
-            return f'{type(address)(mapped)}/{bits}'
-        return str(type(address)(mapped))
+        value = type(address)(mapped)
+        label = ipv4_label(value) if size == 32 else str(value)
+        return label + separator + suffix
 
     def text(self, value):
         value = clean(value, 512)
@@ -278,11 +320,10 @@ class Privacy:
                 out[key] = value
         if peer:
             return out
-        if row['kind'] == 'service_group' and not out.get('confirmed_owner'):
-            out.update(basis='Имя процесса недоступно или удалено при экспорте.',
-                       detail='Имя процесса недоступно или удалено при экспорте.')
         if row['kind'] == 'service_group' and self.remove_processes:
             out.update(application='', category='unknown', purpose_confidence='unknown')
+        if row['kind'] == 'service_group' and row.get('process') and not out.get('process'):
+            out.update(owner_state='redacted', basis=OWNER_LABELS['redacted'], detail=OWNER_LABELS['redacted'])
         return observation(out.pop('kind'), out.pop('source'), out.pop('time'), out.pop('scope'), out)
 
     def source(self, name):
@@ -293,6 +334,7 @@ class Privacy:
     def facts(self, rows):
         for row in rows:
             kind, entity, detail = row['kind'], row['entity'], row['detail']
+            mask_field = kind == 'dhcp' and entity.lower().rpartition(' ')[-1] in ('netmask', 'subnet_mask')
             if kind == 'dns' and entity in ('search', 'domain'):
                 continue
             if row['source'] == '/etc/hosts':
@@ -330,7 +372,7 @@ class Privacy:
             if kind == 'service' and self.key:
                 # The typed bindings already retain scopes and mapped addresses.
                 continue
-            yield {'kind': kind, 'entity': self.text(entity), 'detail': self.text(detail),
+            yield {'kind': kind, 'entity': self.text(entity), 'detail': detail if mask_field else self.text(detail),
                    'source': self.source(row['source']), 'via': self.iface(row['via']),
                    'time': row['time'], 'confidence': row['confidence']}
 
@@ -341,8 +383,32 @@ class Privacy:
             if category not in supplied:
                 source_status.append({'source': 'Административные отчёты', 'category': category, 'status': 'not_provided',
                                       'count': 0, 'time': snapshot['time'], 'reason': 'Отчёт не предоставлен.'})
+        rows = [self.record(row) for row in snapshot['deep_observations']]
+        # Removing a name can merge several groups. Keep each binding once in the surviving group.
+        groups = {}
+        for row in rows:
+            if row['kind'] != 'service_group':
+                continue
+            key = row['source'], row['scope'], row.get('owner_state'), row['process']
+            if key not in groups:
+                groups[key] = row
+                continue
+            previous = groups[key]
+            binds = {binding_key(bind): bind for bind in (*previous['binds'], *row['binds'])}
+            ordered = list(binds.values())
+            attrs = {key: value for key, value in previous.items() if key not in ('id', 'kind', 'source', 'time', 'scope')}
+            groups[key] = observation('service_group', row['source'], row['time'], row['scope'],
+                                      {**attrs, 'binds': ordered, 'listens_nonloopback':
+                                       any(bind['reach'] != 'loopback' for bind in ordered)})
+        rows = [row for row in rows if row['kind'] != 'service_group']
+        for index, row in enumerate(rows):
+            if 'socket_counts' in row:
+                stats = {**row['socket_counts'], 'group_bindings': sum(len(group['binds']) for group in groups.values())}
+                attrs = {key: value for key, value in row.items() if key not in ('id', 'kind', 'source', 'time', 'scope')}
+                rows[index] = observation(row['kind'], row['source'], row['time'], row['scope'],
+                                          {**attrs, 'socket_counts': stats})
         return {'time': snapshot['time'], 'facts': list(self.facts(snapshot['facts'])),
-                'deep_observations': [self.record(row) for row in snapshot['deep_observations']],
+                'deep_observations': [*groups.values(), *rows],
                 'sources': [[kind, self.source(source)] for kind, source in snapshot['sources']],
                 'source_status': source_status,
                 'sections': self.sections(snapshot.get('sections', {}))}
@@ -360,6 +426,8 @@ class Privacy:
                 cleaned['interface'] = self.iface(cleaned['interface'])
             if 'entries' in cleaned:
                 cleaned['entries'] = [self.address(entry) for entry in cleaned['entries']]
+            if 'expressions' in cleaned:
+                cleaned['expressions'] = redact_expression(cleaned['expressions'], self.address, self.iface)
             if 'conditions' in cleaned:
                 conditions = []
                 for condition in cleaned['conditions']:

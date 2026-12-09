@@ -130,7 +130,7 @@ def mdns_endpoints(scopes):
                 yield address, dev, service, host, port
 
 
-def collect(run=None, read_file=None):
+def collect(run=None, read_file=None, socket_args=None):
     run = run or command
     read_file = read_file or read
     facts = []
@@ -335,8 +335,12 @@ def collect(run=None, read_file=None):
         if not lease_count:
             add('dhcp', 'systemd-networkd leases', str(lease_dir), 'No readable IPv4 lease metadata', confidence='unknown')
 
-    args = ['ss', '-H', '-lntu']
+    basic_sockets = ['ss', '-H', '-lntu']
+    args = socket_args or basic_sockets
     raw, reason = run(args)
+    if raw is None and args != basic_sockets:
+        args = basic_sockets
+        raw, reason = run(args)
     source = ' '.join(args)
     if raw is not None:
         sources.add(('service', source))

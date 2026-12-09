@@ -3,8 +3,9 @@ import json
 import re
 import shlex
 
+import nft_details as detail
 from policy_records import ACTIONS, FAMILIES, FIREWALL_SERVICES, HOOKS, MAX_RECORDS, PROTOCOLS
-from policy_records import condition, is_int, is_ip, port
+from policy_records import SHAPES, condition, is_int, is_ip, port
 
 STANDARD = {'filter', 'nat', 'mangle', 'raw', 'security', 'input', 'output', 'forward', 'prerouting', 'postrouting'}
 NEGATED = {'!=': 'neq', '==': 'eq', 'in': 'member', 'not in': 'not_member'}
@@ -70,7 +71,7 @@ def nft_condition(expr, label):
     return match(field, right, op)
 
 
-def nft_rules(raw):
+def nft_rules(raw, maximal=False):
     data = json.loads(raw)
     if not isinstance(data, dict) or not isinstance(data.get('nftables'), list):
         raise ValueError('Некорректный вывод nftables.')
@@ -85,18 +86,24 @@ def nft_rules(raw):
         if not isinstance(entry, dict) or len(entry) != 1:
             raise ValueError('Некорректный элемент nftables.')
         kind, value = next(iter(entry.items()))
-        if kind in ('metainfo', 'table', 'counter'):
+        if kind == 'metainfo' or not maximal and kind in ('table', 'counter'):
             continue
         if not isinstance(value, dict):
             raise ValueError('Некорректный элемент nftables.')
-        if kind not in ('chain', 'rule', 'set', 'map', 'flowtable', 'quota'):
-            out.append(({'mechanism': 'nftables', 'type': 'engine'}, 'partial'))
+        allowed = ('chain', 'rule', 'set', 'map', 'flowtable', 'quota', 'table', 'counter', 'limit')
+        if kind not in allowed:
+            item = {'mechanism': 'nftables', 'type': 'engine'}
+            if maximal:
+                item.update(expressions=[detail.unsupported(kind)], unsupported_count=1)
+            out.append((item, 'partial'))
             continue
         family = value.get('family')
         item = {'mechanism': 'nftables', 'type': kind if kind in ('chain', 'rule', 'set') else 'engine',
                 'family': family if family in FAMILIES else 'unknown', 'table': label(value.get('table'), 'table')}
         chain = value.get('chain') if kind == 'rule' else value.get('name')
         mode = 'runtime'
+        if maximal and is_int(value.get('handle')):
+            item['handle'] = value['handle']
         if kind == 'chain':
             item['chain'] = label(chain, 'chain')
             for key, allowed in (('hook', HOOKS), ('policy', ACTIONS)):
@@ -104,6 +111,11 @@ def nft_rules(raw):
                     item[key] = value[key]
             if is_int(value.get('prio'), -2**31, 2**31-1):
                 item['priority'] = value['prio']
+            if maximal:
+                if value.get('type') in ('filter', 'nat', 'route'):
+                    item['chain_type'] = value['type']
+                if detail.string_match(value.get('dev'), detail.IFACE):
+                    item['interface'] = value['dev']
         elif kind == 'set':
             item['target'] = label(value.get('name'), 'set')
             entries = value.get('elem', [])
@@ -112,6 +124,29 @@ def nft_rules(raw):
                 item['entries'] = [x for x in entries[:64] if is_ip(x)]
                 if len(item['entries']) != len(entries):
                     mode = 'partial'
+                if maximal:
+                    flags = value.get('flags', [])
+                    types = value.get('type', [])
+                    if isinstance(types, str):
+                        types = [types]
+                    mode = 'runtime'
+                    if SHAPES['firewall']['set_flags'](flags):
+                        item['set_flags'] = flags
+                    else:
+                        mode = 'partial'
+                    if SHAPES['firewall']['set_types'](types):
+                        item['set_types'] = types
+                    else:
+                        mode = 'partial'
+                    for offset in range(0, len(entries), detail.SET_CHUNK):
+                        terms = [detail.operand(term, label, 'ifname' in types)
+                                 for term in entries[offset:offset + detail.SET_CHUNK]]
+                        skipped = sum(detail.incomplete(term) for term in terms)
+                        out.append(({**{k: v for k, v in item.items() if k != 'entries'}, 'type': 'set_elements', 'order': offset,
+                                     'expressions': terms, 'unsupported_count': skipped},
+                                    'partial' if skipped else 'runtime'))
+                        if skipped:
+                            mode = 'partial'
         elif kind == 'rule':
             item['chain'] = label(chain, 'chain')
             key = (item['family'], item['table'], item['chain'])
@@ -158,10 +193,25 @@ def nft_rules(raw):
             if len(exprs) > 32 or len(item['conditions']) > 32:
                 mode = 'partial'
                 item['conditions'] = item['conditions'][:32]
+            if maximal:
+                terms = [detail.statement(expr, label) for expr in exprs[:detail.MAX_TERMS]]
+                skipped = sum(detail.incomplete(term) for term in terms) + max(0, len(exprs) - detail.MAX_TERMS)
+                item.update(expressions=terms, unsupported_count=skipped)
+                mode = 'partial' if skipped else 'runtime'
+        elif kind == 'table' and maximal:
+            item.update(type='table', table=label(value.get('name'), 'table'))
+        elif kind in ('counter', 'limit') and maximal:
+            node = detail.statement({kind: {k: v for k, v in value.items() if k not in ('name', 'family', 'table', 'handle')}}, label)
+            skipped = int(detail.incomplete(node))
+            item.update(type=kind + '_object', target=label(value.get('name'), kind),
+                        expressions=[node], unsupported_count=skipped)
+            mode = 'partial' if skipped else 'runtime'
         else:
             mode = 'partial'
+            if maximal:
+                item.update(expressions=[detail.unsupported(kind)], unsupported_count=1)
         out.append((item, mode))
-        if len(out) > MAX_RECORDS['firewall']:
+        if len(out) > (16000 if maximal else MAX_RECORDS['firewall']):
             break
     return out
 
@@ -171,6 +221,9 @@ XT_FIELDS = {'-s': 'source', '--source': 'source', '-d': 'destination', '--desti
              '--out-interface': 'out_interface', '-p': 'protocol', '--protocol': 'protocol',
              '--sport': 'source_port', '--source-port': 'source_port', '--dport': 'destination_port',
              '--destination-port': 'destination_port', '--ctstate': 'state', '--state': 'state'}
+XT_LIST_FIELDS = {'--sports': 'source_port', '--source-ports': 'source_port',
+                  '--dports': 'destination_port', '--destination-ports': 'destination_port',
+                  '--ctstate': 'state', '--state': 'state'}
 XT_HOOKS = {item.upper(): item for item in HOOKS if item != 'unknown'}
 COUNTER = re.compile(r'^\[([0-9]{1,20}):([0-9]{1,20})\]\s*')
 
@@ -233,15 +286,21 @@ def xt_rules(raw, mechanism):
                 if word == '!':
                     negate = True
                     continue
-                if word in XT_FIELDS:
+                if word in XT_LIST_FIELDS:
+                    field = XT_LIST_FIELDS[word]
+                    values = next(words, '').lower().split(',')
+                    cond = {'field': field, 'op': 'not_in' if negate else 'in', 'values': values}
+                    if condition(cond) and len(row['conditions']) < 32:
+                        row['conditions'].append(cond)
+                    else:
+                        mode = 'partial'
+                elif word in XT_FIELDS:
                     field = XT_FIELDS[word]
-                    values = next(words, '').lower().split(',') if field == 'state' else [next(words, '')]
-                    for value in values:
-                        cond = match(field, value, 'neq' if negate else 'eq')
-                        if cond and len(row['conditions']) < 32:
-                            row['conditions'].append(cond)
-                        else:
-                            mode = 'partial'
+                    cond = match(field, next(words, ''), 'neq' if negate else 'eq')
+                    if cond and len(row['conditions']) < 32:
+                        row['conditions'].append(cond)
+                    else:
+                        mode = 'partial'
                 elif word in ('-j', '--jump', '-g', '--goto'):
                     target = next(words, '')
                     if target.lower() in ACTIONS:
@@ -362,14 +421,27 @@ def ufw_rules(raw):
     return rows
 
 
-def collect_firewall(observe):
-    observe('firewall', 'nftables', ['nft', '-j', 'list', 'ruleset'], nft_rules)
+def collect_firewall(sources):
+    observe = sources.observe
+    status = observe('firewall', 'nftables', ['nft', '-j', 'list', 'ruleset'],
+                     lambda raw: nft_rules(raw, sources.maximal))
     for name in ('iptables', 'ip6tables'):
+        version = sources.sources.run([name, '--version'])[0] if sources.maximal and status in ('available', 'empty') else ''
+        nft_backend = '(nf_tables)' in (version or '')
+
         def parse(raw, name=name):
-            backend = name + '-nft' if '(nf_tables)' in raw else name
+            backend = name + '-nft' if nft_backend or '(nf_tables)' in raw else name
             return xt_rules(raw, backend)
 
-        observe('firewall', name, [name + '-save', '-c'], parse)
+        if sources.maximal and status in ('available', 'empty'):
+            def projected(raw, parse=parse):
+                rows = parse(raw)
+                if nft_backend or '(nf_tables)' in raw:
+                    return [], len(rows)
+                return rows, 0
+            sources.observe_filtered('firewall', name, [name + '-save', '-c'], projected, 'duplicate_view')
+        else:
+            observe('firewall', name, [name + '-save', '-c'], parse)
     observe('firewall', 'firewalld', ['firewall-cmd', '--list-all-zones'], firewalld)
     observe('firewall', 'firewalld', ['firewall-cmd', '--list-all-policies'], lambda raw: firewalld(raw, True))
     observe('firewall', 'ufw', ['ufw', 'status', 'verbose'], ufw_rules)

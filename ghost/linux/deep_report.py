@@ -3,6 +3,7 @@ from collections import defaultdict
 from datetime import datetime
 import ipaddress
 
+from address_labels import numeric_address
 from infrastructure import ROLES, observation
 
 LOCAL_KINDS = {'self', 'gateway', 'neighbor', 'local_name', 'advertisement', 'linux_fdb', 'linux_lldp'}
@@ -166,7 +167,7 @@ def enrich(report, by_evidence, sid, snapshot):
     families = defaultdict(dict)
     for row in evidence.values():
         if row['kind'] == 'self_address':
-            families[row['scope']].setdefault(ipaddress.ip_address(row['ip']).version, row['id'])
+            families[row['scope']].setdefault(ipaddress.ip_address(numeric_address(row['ip'])).version, row['id'])
     dual = [ref for vals in families.values() if len(vals) > 1 for ref in vals.values()]
     binds = defaultdict(set)
     bind_refs = defaultdict(set)

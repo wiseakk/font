@@ -2,6 +2,7 @@
 from pathlib import Path
 import re
 from shutil import which
+import time
 
 from policy_records import VERSION, VEYON_FEATURES, is_int
 
@@ -14,6 +15,9 @@ AUTH = {'0': 'logon', '1': 'key_file', 'logonauthentication': 'logon', 'keyfilea
 CONFIG_KEYS = {'Authentication/Method': 'authentication', 'AccessControl/AccessRestrictedToUserGroups': 'groups',
                'AccessControl/AccessControlRulesProcessingEnabled': 'rules', 'Network/LocalConnectOnly': 'localhost_only',
                'Network/VeyonServerPort': 'port', 'Service/MultiSession': 'multi_session'}
+MAX_KEYS = {'Network/VncServerPort': 'vnc_port', 'Network/DemoServerPort': 'demo_port',
+            'Service/FailedAuthenticationNotifications': 'notify_auth_failure',
+            'Service/RemoteConnectionNotifications': 'notify_remote_connection'}
 
 
 def component(name):
@@ -52,6 +56,9 @@ def collect_veyon(sources):
     sources.observe('veyon', 'Veyon systemd', ['systemctl', 'show', '--no-ask-password', '-p', 'LoadState',
                                               '-p', 'ActiveState', 'veyon.service'], systemd_status)
     service_found = any(row['type'] == 'service' for row in observed)
+    if sources.maximal and (any(installed.values()) or service_found):
+        sources.add('veyon', 'Veyon documentation', [
+            ({'type': 'documentation', 'features': sorted(VEYON_FEATURES)}, 'documented')])
     sources.add('veyon', 'Veyon components', [
         ({'type': 'installation', 'installed': True}, 'configuration')] if any(installed.values()) or service_found else [])
     cli = installed['cli']
@@ -74,21 +81,31 @@ def collect_veyon(sources):
             sources.add('veyon', 'Veyon CLI', [
                 ({'type': 'configuration', 'disabled_feature_count': len(uids)}, 'configuration')])
     fields = {}
-    for key, name in CONFIG_KEYS.items():
-        raw, _ = sources.sources.run([cli, 'config', 'get', key])
+    keys = CONFIG_KEYS | MAX_KEYS if sources.maximal else CONFIG_KEYS
+    missing, denied = 0, False
+    started = time.monotonic()
+    for key, name in keys.items():
+        raw, reason = sources.sources.run([cli, 'config', 'get', key])
         value = scalar(raw) if raw is not None else ''
+        denied |= 'Недостаточно прав' in (reason or '')
+        is_port = name == 'port' or name.endswith('_port')
         if name == 'authentication' and value in AUTH:
             fields[name] = AUTH[value]
-        elif name == 'port' and value.isascii() and value.isdecimal() and is_int(int(value), 1, 65535):
+        elif is_port and value.isascii() and value.isdecimal() and is_int(int(value), 1, 65535):
             fields[name] = int(value)
-        elif name != 'port' and name != 'authentication' and value in BOOLS:
+        elif not is_port and name != 'authentication' and value in BOOLS:
             fields[name] = BOOLS[value]
+        else:
+            missing += 1
     groups = fields.pop('groups', None)
     rules = fields.pop('rules', None)
     if groups is not None and rules is not None:
         fields['access'] = 'groups' if groups else 'rules' if rules else 'authenticated'
     if fields:
         sources.add('veyon', 'Veyon CLI', [({'type': 'configuration', **fields},
-                    'configuration' if len(fields) == 5 else 'partial')])
+                    'partial' if missing else 'configuration')], excluded=missing,
+                    reason='permission' if denied else 'partial' if missing else 'none',
+                    duration_ms=round((time.monotonic() - started) * 1000))
     else:
-        sources.status('veyon', 'Veyon CLI', 'unavailable', reason='failed')
+        sources.status('veyon', 'Veyon CLI', 'unavailable', excluded=missing,
+                       reason='permission' if denied else 'failed', duration_ms=round((time.monotonic() - started) * 1000))

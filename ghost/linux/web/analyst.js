@@ -346,6 +346,11 @@ function servicePanel(deep) {
   list.id = "service-attribution";
   list.append(el("p", "Привязка показывает, на каких адресах ядро принимает трафик. Внешняя доступность зависит от маршрутов, фильтрации и правил приложения.", "muted"));
   const groups = deep.services.map(id => report.evidence[id]).sort((a, b) => Number(b.confirmed_owner) - Number(a.confirmed_owner));
+  if (deep.socket_counts) {
+    const c = deep.socket_counts;
+    list.append(el("p", `Строк источника ${c.source_rows} · уникальных привязок ${c.exported_bindings} · исключено ${c.excluded_rows}`),
+      el("small", `Повторы ${c.duplicates} · неподдерживаемые строки ${c.excluded_invalid} · предел ${c.excluded_limit}`));
+  }
   for (const ref of deep.local_apis || []) {
     const app = report.evidence[ref];
     list.append(el("p", app.application), el("small", app.detail), proofGroup([ref], report.evidence, "Ответ локального API"));
@@ -366,7 +371,9 @@ function servicePanel(deep) {
     const bindingCount = app.binds.length;
     const bindingLabel = new Intl.PluralRules("ru").select(bindingCount);
     const bindingWord = {one: "привязка", few: "привязки", many: "привязок", other: "привязок"}[bindingLabel];
-    const group = disclosure(`${app.process || "Процесс не виден"} · ${bindingCount} ${bindingWord}`);
+    const owner = {not_reported: "Источник без сведений о процессе", permission_denied: "Доступ к сведениям ограничен",
+      source_unavailable: "Источник атрибуции недоступен", redacted: "Имя удалено при экспорте"}[app.owner_state];
+    const group = disclosure(`${app.process || owner || "Процесс не виден"} · ${bindingCount} ${bindingWord}`);
     if (app.application) group.append(el("p", app.application), el("small", "Типичное назначение по имени процесса · предположение"));
     group.append(el("p", app.basis), el("small", `${app.source} · ${textTime(app.time)}`));
     for (const bind of app.binds.slice(0, 80)) {
@@ -949,6 +956,12 @@ function archiveData() {
     }
   }
   const sources = disclosure("Состояния источников в архиве");
+  const missing = Object.entries(report.archive.uncollected_categories || {});
+  if (missing.length) {
+    const unavailable = disclosure(`Категории без данных · ${missing.length}`);
+    for (const [category, states] of missing) unavailable.append(el("p", `${category} · ${states.join(", ")}`));
+    box.append(unavailable);
+  }
   for (const source of report.archive.source_status) {
     const title = {available: "Доступен", empty: "Пуст", unavailable: "Недоступен", error: "Ошибка", not_provided: "Не предоставлен"}[source.status];
     sources.append(el("p", `${source.source} · ${source.category} · ${title} · ${source.count} записей`),

@@ -5,9 +5,11 @@ import os
 from pathlib import Path
 import re
 from shutil import which
+import time
 
 from firewall_sources import collect_firewall, labels, match
-from policy_records import INTERFACE, MAX_RECORDS, MODES, SECTIONS, is_int, is_ip, record
+from max_sources import collect_max
+from policy_records import INTERFACE, MAX_RECORDS, MODES, SECTIONS, ALL_SECTIONS, is_int, is_ip, record
 from veyon_sources import collect_veyon
 
 PROXY_KEYS = {'http': ('http_proxy', 'HTTP_PROXY'), 'https': ('https_proxy', 'HTTPS_PROXY'),
@@ -141,44 +143,61 @@ def browser_policy(raw, browser):
 
 
 class PolicySources:
-    def __init__(self, sources, at):
-        self.sources, self.at = sources, at
-        self.rows = {category: [] for category in SECTIONS}
+    def __init__(self, sources, at, maximal=False):
+        self.sources, self.at, self.capture_time = sources, at, at
+        self.maximal = maximal
+        self.rows = {category: [] for category in (ALL_SECTIONS if maximal else SECTIONS)}
 
-    def status(self, category, source, status, count=0, reason='none'):
-        fields = {'category': category, 'status': status, 'count': count, 'reason': reason}
+    def status(self, category, source, status, count=0, reason='none', excluded=0, duration_ms=0):
+        fields = {'category': category, 'status': status, 'count': count, 'reason': reason,
+                  'excluded': excluded, 'duration_ms': duration_ms}
         self.rows['coverage'].append(record(source, self.at, fields, 'coverage',
                                             'unknown' if status in ('unavailable', 'error', 'not_provided') else 'confirmed'))
+        return status
 
-    def add(self, category, source, rows):
+    def add(self, category, source, rows, duration_ms=0, excluded=0, reason='none'):
         target = self.rows[category]
         start = len(target)
-        limited = False
+        discarded = 0
+        partial = False
+        maximum = 16000 if self.maximal and category == 'firewall' else MAX_RECORDS[category]
         for fields, limit in rows:
-            if len(target) >= MAX_RECORDS[category]:
-                limited = True
-                break
-            target.append(record(source, self.at, fields, limit))
+            if len(target) >= maximum:
+                discarded += 1
+            else:
+                target.append(record(source, self.at, fields, limit))
+                partial |= limit == 'partial'
         count = len(target) - start
-        self.status(category, source, 'error' if limited else 'available' if count else 'empty', count,
-                    'limit' if limited else 'none')
+        return self.status(category, source, 'error' if discarded else 'available' if count else 'empty', count,
+                           'limit' if discarded else reason if reason != 'none' else 'partial' if partial else 'none',
+                           excluded + discarded, duration_ms)
 
-    def consume(self, category, source, raw, parse):
+    def consume(self, category, source, raw, parse, duration_ms=0, filtered=None):
         try:
-            self.add(category, source, list(parse(raw)))
+            if filtered:
+                rows, excluded = parse(raw)
+                return self.add(category, source, rows, duration_ms, excluded, filtered if excluded else 'none')
+            return self.add(category, source, list(parse(raw)), duration_ms)
         except (ValueError, TypeError, RecursionError, KeyError, AttributeError):
-            self.status(category, source, 'error', reason='invalid')
+            return self.status(category, source, 'error', reason='invalid', duration_ms=duration_ms)
 
-    def observe(self, category, source, args, parse):
+    def observe(self, category, source, args, parse, accept=None, filtered=None):
+        start = time.monotonic()
         raw, reason = self.sources.run(args)
+        elapsed = round((time.monotonic() - start) * 1000)
         if raw is None:
+            if accept is not None and reason == 'Утилита завершилась с кодом 1.':
+                # systemd-detect-virt documents exit 1 for a native system.
+                return self.consume(category, source, accept, parse, elapsed, filtered)
             status = self.sources.commands.get(' '.join(args), ('unavailable', ''))[0]
-            cause = ('missing' if 'не установлена' in reason else 'permission' if 'Недостаточно прав' in reason
-                     else 'timeout' if 'секунд' in reason
-                     else 'limit' if 'МиБ' in reason else 'failed')
-            self.status(category, source, status, reason=cause)
-        else:
-            self.consume(category, source, raw, parse)
+            returned = reason or ''
+            cause = ('missing' if 'не установлена' in returned else 'permission' if 'Недостаточно прав' in returned
+                     else 'timeout' if 'секунд' in returned else 'limit' if 'МиБ' in returned else 'failed')
+            return self.status(category, source, status, reason=cause, duration_ms=elapsed)
+        return self.consume(category, source, raw, parse, elapsed, filtered)
+
+    def observe_filtered(self, category, source, args, parse, reason):
+        return self.observe(category, source, args, parse, filtered=reason)
 
     def browser(self, source, browser, locations):
         files = []
@@ -206,8 +225,8 @@ class PolicySources:
             self.status('network_policy', source, 'error', reason='invalid')
         self.add('network_policy', source, parsed)
 
-    def collect(self):
-        collect_firewall(self.observe)
+    def collect(self, session=None, journal_since=None, own_uid=None):
+        collect_firewall(self)
         if which('ebtables'):
             self.add('firewall', 'ebtables', [({'mechanism': 'ebtables', 'type': 'engine'}, 'partial')])
         names = self.sources.read('/proc/net/ip_tables_names')
@@ -231,8 +250,20 @@ class PolicySources:
         else:
             self.consume('dns', 'resolv.conf', raw, resolvers)
         self.observe('dns', 'resolvectl', ['resolvectl', '--no-ask-password', 'dns'], resolved_dns)
-        self.add('proxy', 'proxy environment', environment_proxy(os.environ))
-        if os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
+        if session is not None:
+            self.at = session['time']
+            self.add('proxy', 'user session', [(row, 'configuration') for row in session['proxy']])
+            desktop = session['desktop_status']
+            self.status('proxy', 'GNOME proxy', desktop, sum(row['type'] == 'desktop' for row in session['proxy']),
+                        'none' if desktop == 'available' else 'no_session')
+            self.at = self.capture_time
+        else:
+            self.add('proxy', 'proxy environment', environment_proxy(os.environ))
+        if session is not None:
+            pass
+        elif self.maximal and os.geteuid() == 0:
+            self.status('proxy', 'GNOME proxy', 'not_provided', reason='no_session')
+        elif os.environ.get('DBUS_SESSION_BUS_ADDRESS'):
             self.observe('proxy', 'GNOME proxy', ['gsettings', 'get', 'org.gnome.system.proxy', 'mode'],
                          lambda value: [({'type': 'desktop', 'mode': value.strip().strip("'")}, 'configuration')]
                          if value.strip().strip("'") in MODES else [])
@@ -244,5 +275,7 @@ class PolicySources:
         for source, (browser, locations) in MANAGED.items():
             self.browser(source, browser, locations)
         collect_veyon(self)
+        if self.maximal:
+            collect_max(self, journal_since, own_uid)
         self.status('diagnostics', 'Network diagnostic', 'not_provided', reason='not_configured')
         return self.rows

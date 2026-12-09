@@ -3,6 +3,8 @@ from collections import defaultdict, deque
 import ipaddress
 import re
 
+from address_labels import is_pseudonym, numeric_address
+
 ENGINE = 'GHOST Intelligence 2'
 EMPTY = {'Neighbor table', 'Local sockets'}
 LINK_STATES = {'REACHABLE', 'STALE', 'DELAY', 'PROBE', 'PERMANENT', 'NOARP'}
@@ -25,7 +27,7 @@ def field(fact, key):
 
 def ip(value):
     try:
-        return ipaddress.ip_address(value)
+        return ipaddress.ip_address(numeric_address(value))
     except ValueError:
         return None
 
@@ -33,7 +35,7 @@ def ip(value):
 def gateway(fact):
     value = field(fact, 'gateway')
     address = ip(value)
-    return value if address and not address.is_unspecified and not address.is_multicast else ''
+    return value if address and (is_pseudonym(value) or not address.is_unspecified and not address.is_multicast) else ''
 
 
 def default_route(fact):
@@ -43,7 +45,7 @@ def default_route(fact):
 def neighbor_link(fact):
     address = ip(fact['entity'])
     mac = field(fact, 'MAC')
-    if not (address and not address.is_multicast and not address.is_unspecified and
+    if not (address and (is_pseudonym(fact['entity']) or not address.is_multicast and not address.is_unspecified) and
             fact['via'] and re.fullmatch(r'(?:[\da-fA-F]{2}:){5}[\da-fA-F]{2}', mac) and
             mac != '00:00:00:00:00:00' and not int(mac[:2], 16) & 1):
         return False

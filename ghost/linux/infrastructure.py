@@ -10,11 +10,13 @@ from pathlib import Path
 import re
 import unicodedata
 
+from address_labels import ipv4_label, is_pseudonym, numeric_address
+
 from intelligence import default_route, field, gateway, neighbor_link
 
 MAX_IMPORT = 512 * 1024
 MAX_ROWS = 1500
-KINDS = {'dhcp', 'router', 'switch', 'lldp', 'inventory'}
+KINDS = {'dhcp', 'router', 'switch', 'lldp', 'inventory', 'ap'}
 ROLES = {
     'self': 'Собственный компьютер', 'gateway': 'Маршрутизатор или шлюз',
     'switch': 'Коммутатор', 'ap': 'Точка доступа', 'server': 'Сервер',
@@ -40,9 +42,12 @@ def sid(prefix, value):
     return prefix + hashlib.sha256(body.encode()).hexdigest()[:16]
 
 
-def ip(value):
+def ip(value, allow_pseudonym=False):
+    value = clean(value, 80).split('%', 1)[0]
+    if allow_pseudonym and is_pseudonym(value):
+        return value
     try:
-        address = ipaddress.ip_address(clean(value, 80).split('%', 1)[0])
+        address = ipaddress.ip_address(value)
     except ValueError:
         return ''
     return str(address) if not address.is_unspecified and not address.is_multicast and str(address) != '255.255.255.255' else ''
@@ -130,6 +135,8 @@ def import_report(filename, content):
             raise ValueError(f'Строка {number}: нужны корректные kind, scope и observed_at с часовым поясом.')
         source = 'Отчёт · ' + (clean(envelope.get('source') or row.get('source'), 60) or label)
         attrs = node_fields(row)
+        if kind == 'ap':
+            attrs['role'] = attrs['role'] or 'ap'
         if not any(attrs[key] for key in ('ip', 'mac', 'asset')):
             raise ValueError(f'Строка {number}: нужен корректный IP, MAC или административный asset.')
         state = clean(row.get('state'), 16).lower()
@@ -172,6 +179,7 @@ def linux_observations(snapshot):
         segment = segment or 'linux-unscoped'
         entity = clean(fact['entity'], 190)
         detail = clean(fact['detail'], 280)
+        addr = ip(entity.split('/')[0] if kind == 'address' else entity, allow_pseudonym=True)
         if fact['confidence'] == 'unknown':
             records.append(observation('unavailable', source, observed, segment, {'topic': kind, 'detail': detail}))
             continue
@@ -179,27 +187,28 @@ def linux_observations(snapshot):
             records.append(observation('interface_parameter', source, observed, segment,
                                        {'topic': entity, 'detail': detail}))
         elif kind == 'address':
-            addr = ip(entity.split('/')[0])
-            if addr and not ipaddress.ip_address(addr).is_loopback:
+            if addr and (is_pseudonym(addr) or not ipaddress.ip_address(addr).is_loopback):
                 records.append(observation('self_address', source, observed, segment, {'ip': addr, 'detail': entity}))
-        elif kind == 'neighbor' and ip(entity):
-            attrs = {'ip': ip(entity), 'mac': mac(field(fact, 'MAC')) if neighbor_link(fact) else '',
+        elif kind == 'neighbor' and addr:
+            attrs = {'ip': addr, 'mac': mac(field(fact, 'MAC')) if neighbor_link(fact) else '',
                      'state': clean(field(fact, 'NUD'), 40), 'linked': neighbor_link(fact)}
             if source == '/etc/hosts':
                 attrs['name'] = clean(field(fact, 'name'), 100)
             records.append(observation('local_name' if source == '/etc/hosts' else 'neighbor',
                                        source, observed, segment, attrs))
         elif kind == 'route' and default_route(fact) and gateway(fact):
-            records.append(observation('gateway', source, observed, segment, {'ip': ip(gateway(fact)), 'detail': detail}))
+            records.append(observation('gateway', source, observed, segment,
+                                       {'ip': ip(gateway(fact), allow_pseudonym=True), 'detail': detail}))
         elif kind == 'segment':
             try:
-                prefix = str(ipaddress.ip_network(entity, strict=False))
+                network = ipaddress.ip_network(numeric_address(entity), strict=False)
             except ValueError:
                 continue
+            prefix = f'{ipv4_label(network.network_address)}/{network.prefixlen}' if is_pseudonym(entity) else str(network)
             records.append(observation('prefix', source, observed, segment, {'prefix': prefix}))
-        elif kind == 'advertisement' and ip(entity) and field(fact, 'service'):
+        elif kind == 'advertisement' and addr and field(fact, 'service'):
             records.append(observation('advertisement', source, observed, segment,
-                                       {'ip': ip(entity), 'service': clean(field(fact, 'service'), 64),
+                                       {'ip': addr, 'service': clean(field(fact, 'service'), 64),
                                         'name': clean(field(fact, 'host'), 100), 'detail': detail}))
         elif kind in ('dns', 'dhcp', 'service', 'advertisement'):
             observation_kind = {'service': 'local_service'}.get(kind, kind)
@@ -207,9 +216,9 @@ def linux_observations(snapshot):
                 observation_kind = 'local_service_empty'
             records.append(observation(observation_kind, source, observed, segment,
                                        {'topic': entity, 'detail': detail}))
-        elif kind == 'vendor' and ip(entity):
+        elif kind == 'vendor' and addr:
             records.append(observation('vendor', source, observed, segment,
-                                       {'ip': ip(entity), 'detail': detail}))
+                                       {'ip': addr, 'detail': detail}))
     return records
 
 
@@ -341,7 +350,7 @@ def analyze(snapshot, imported=()):
                   'names': names, 'addresses': address_set, 'macs': hardware,
                   'roles': roles, 'evidence': sorted(e['id'] for e in items),
                   'counted': key[0] not in ('collision', 'ambiguous') and any(
-                      e['kind'] in ('self', 'dhcp', 'router', 'switch', 'lldp', 'inventory', 'peer', 'advertisement',
+                      e['kind'] in ('self', 'dhcp', 'router', 'switch', 'lldp', 'inventory', 'ap', 'peer', 'advertisement',
                                     'linux_fdb', 'linux_lldp')
                       or (e['kind'] == 'gateway' and 'deep_observations' in snapshot)
                       or e.get('linked') for e in items)}
@@ -384,10 +393,13 @@ def analyze(snapshot, imported=()):
     for (segment, prefix), refs in sorted(prefixes.items()):
         ident = sid('S-', [segment, prefix])
         subnets.append({'id': ident, 'label': prefix, 'scope': segment, 'evidence': refs})
-        net = ipaddress.ip_network(prefix)
+        net = ipaddress.ip_network(numeric_address(prefix))
         for key, rows in groups.items():
             for e in rows:
-                if e['scope'] == segment and e.get('ip') and ipaddress.ip_address(e['ip']) in net:
+                address = e.get('ip')
+                if (e['scope'] == segment and address
+                        and (net.prefixlen == 0 or is_pseudonym(address) == is_pseudonym(prefix))
+                        and ipaddress.ip_address(numeric_address(address)) in net):
                     link(sid('N-', key), ident, 'computed_subnet', refs + [e['id']])
                     break
 

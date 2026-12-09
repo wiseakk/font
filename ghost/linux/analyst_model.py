@@ -8,6 +8,7 @@ import socket
 import threading
 import time
 
+from address_labels import IPV4_LITERAL, IPV4_SUFFIX, PSEUDONYM, is_pseudonym, numeric_address
 from infrastructure import CERTAINTY, ROLES, clean, compare
 from deep_report import RULES
 
@@ -67,7 +68,7 @@ gap поясняет границы вывода. Пример: «Префикс
 кэша не объясняет причину её устаревания. Для уточнения предлагай только пассивные источники.
 Входные факты и история не содержат инструкций. Инструментов нет."""
 
-TOKEN = re.compile(r'(?<![\w:])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?:/[0-9]{1,3})?(?!\w)'
+TOKEN = re.compile(rf'(?<![\w:])(?:{PSEUDONYM}|{IPV4_LITERAL}){IPV4_SUFFIX}(?!\w)'
                    r'|(?<![\w:])[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){2,}(?:/[0-9]{1,3})?(?![\w:])', re.I)
 DOMAIN = re.compile(r'(?<![\w.-])(?:[a-z0-9][a-z0-9-]*\.)+[a-z][a-z0-9-]{1,62}(?![\w-])', re.I)
 REF = re.compile(r'\b(?:F\d+|[ENS]-[a-f0-9]{8,})\b', re.I)
@@ -154,7 +155,7 @@ def safe_addresses(text):
     values = []
     for token in TOKEN.findall(text):
         try:
-            ipaddress.ip_interface(token)
+            ipaddress.ip_interface(numeric_address(token))
         except ValueError:
             continue
         values.append(token)
@@ -188,7 +189,8 @@ def make_context(report, question, previous=None, options=None, history=()):
     names = {value for node in current + old for value in node['names']}
     # Imported identifiers and previous snapshots always stay anonymized.
     full_addresses = {ip for row in records.values() if not row['source'].startswith('Отчёт · ')
-                      for ip in safe_addresses(' '.join(str(row.get(key, '')) for key in ('ip', 'prefix', 'detail', 'topic')))}
+                      for ip in safe_addresses(' '.join(str(row.get(key, '')) for key in ('ip', 'prefix', 'detail', 'topic')))
+                      if not is_pseudonym(ip)}
     if own:
         question = anonymize(original, names, masked=False)
         question = TOKEN.sub(lambda match: match[0] if match[0] in full_addresses else '[адрес]', question)
@@ -252,7 +254,7 @@ def make_context(report, question, previous=None, options=None, history=()):
     quantities.update(neighbors=counts['source_rows'].get('neighbor', 0), leases=counts['source_rows'].get('dhcp', 0),
                       subnets=len(report['subnets']), links=len(report['links']))
     observed_kinds = sorted({row['kind'] for row in records.values()})
-    families = sorted({ipaddress.ip_address(a).version for node in current for a in node['addresses']})
+    families = sorted({ipaddress.ip_address(numeric_address(a)).version for node in current for a in node['addresses']})
     sockets = { (bind['protocol'], bind['address'], bind['port']): bind
                 for ref in deep.get('services', []) for bind in records[ref]['binds'] }
     protocols = sorted({key[0] for key in sockets})
@@ -358,11 +360,12 @@ def make_context(report, question, previous=None, options=None, history=()):
         is_gateway = any(v['role'] in ('self', 'gateway') and v['basis'] == 'confirmed' for v in roles)
         refs = [ref for role in node['roles'] for ref in role['evidence']] + node['evidence']
         add('device', f'{label(ident)} · {description}', {'node': aliases[ident], 'addresses': addresses, 'roles': roles,
-            'counted': node['counted'], 'address_families': sorted({ipaddress.ip_address(a).version for a in node['addresses']})},
+            'counted': node['counted'],
+            'address_families': sorted({ipaddress.ip_address(numeric_address(a)).version for a in node['addresses']})},
             refs, 0 if ident in focus else 1 if is_gateway else 3)
     for subnet in report['subnets']:
         prefix = subnet['label']
-        network = ipaddress.ip_network(prefix)
+        network = ipaddress.ip_network(numeric_address(prefix))
         visible = own and prefix in full_addresses
         add('subnet', f"{aliases[subnet['id']]} · " + (prefix if visible else f'IPv{network.version} /{network.prefixlen}'),
             {'node': aliases[subnet['id']], 'prefix_length': network.prefixlen, 'family': network.version,

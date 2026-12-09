@@ -76,12 +76,13 @@ class ArchiveTests(unittest.TestCase):
         for forbidden in ('Forbidden Name', 'personal-name.invalid', 'private-name.invalid',
                           '02:00:00:00:00:40', '192.0.2.97', 'test0', 'portable-inventory'):
             self.assertNotIn(forbidden.encode(), data)
-        self.assertIn('192.', encode(frame).decode())
+        self.assertIn('ip4~', encode(frame).decode())
         origin = Privacy(b'A' * 32)
         import ipaddress
-        mapped = ipaddress.ip_interface(origin.address('192.0.2.2/24'))
+        from address_labels import numeric_address
+        mapped = ipaddress.ip_interface(numeric_address(origin.address('192.0.2.2/24')))
         self.assertNotEqual(mapped.ip, mapped.network.network_address)
-        self.assertIn(ipaddress.ip_address(origin.address('192.0.2.97')), mapped.network)
+        self.assertIn(ipaddress.ip_address(numeric_address(origin.address('192.0.2.97'))), mapped.network)
         self.assertNotEqual(origin.address('::ffff:192.0.2.2'), '::ffff:192.0.2.2')
         self.assertEqual(len(list(capture.rows(EVENTS))), 1)
         self.assertEqual(sender.stat().st_mode & 0o777, 0o600)

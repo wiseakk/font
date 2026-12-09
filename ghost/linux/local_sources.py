@@ -10,6 +10,14 @@ from ghost import collect, command, read
 from infrastructure import clean, ip, mac, observation, scope
 
 SS = ['ss', '-H', '-lntup']
+SS_BASIC = ['ss', '-H', '-lntu']
+OWNER_LABELS = {
+    'observed': 'Имя процесса получено из ss -p.',
+    'not_reported': 'Источник показал привязку без сведений о владельце.',
+    'permission_denied': 'Источник сообщил об ограничении доступа к сведениям о владельце.',
+    'source_unavailable': 'Источник сведений о владельце недоступен. Привязка видна в резервном источнике.',
+    'redacted': 'Имя процесса удалено при экспорте.',
+}
 APPLICATIONS = {
     'ollama': ('local_ai', 'Ollama · запуск локальных моделей'),
     'llama-server': ('local_ai', 'llama.cpp · локальный API моделей'),
@@ -75,52 +83,82 @@ def sockets(raw, limit=2400):
         yield fields[0][:3], bind, sorted(owners)
 
 
-def service_observations(snapshot, run, limit=2400):
+def sockets_from_facts(facts):
+    for fact in facts:
+        protocol, _, address = fact['entity'].partition(' ')
+        if protocol in ('tcp', 'tcp6', 'udp', 'udp6') and (bind := endpoint(address)):
+            yield protocol[:3], bind, []
+
+
+def binding_key(binding):
+    return binding['protocol'], binding['address'], binding['port']
+
+
+def service_observations(snapshot, run, limit=2400, read_basic=False):
     raw, reason = run(SS)
     at = snapshot['time']
     source = ' '.join(SS)
-    if raw is not None:
-        incoming = sockets(raw, limit)
+    owner_state = 'not_reported' if raw is not None else 'source_unavailable'
+    if any(phrase in (reason or '').lower() for phrase in
+           ('permission denied', 'operation not permitted', 'недостаточно прав')):
+        owner_state = 'permission_denied'
+    binding_source = source
+    if raw is None and read_basic:
+        raw, _ = run(SS_BASIC)
+        if raw is not None:
+            binding_source = ' '.join(SS_BASIC)
+    if raw is None:
+        facts = [fact for fact in snapshot.get('facts', []) if fact['kind'] == 'service'
+                 and fact['confidence'] != 'unknown' and fact['entity'] != 'Local sockets']
+        binding_source = 'Локальные таблицы сокетов'
+        source_rows = len(facts)
+        incoming = sockets_from_facts(facts[:limit])
     else:
-        incoming = []
-        for f in snapshot.get('facts', []):
-            if f['kind'] != 'service' or f['confidence'] == 'unknown':
-                continue
-            protocol, _, address = f['entity'].partition(' ')
-            if protocol in ('tcp', 'tcp6', 'udp', 'udp6') and (bind := endpoint(address)):
-                incoming.append((protocol[:3], bind, []))
+        source_rows = len(raw.splitlines())
+        incoming = sockets(raw, limit)
     all_groups = {}
     seen = defaultdict(set)
+    unique = set()
+    parsed = 0
     for protocol, (address, port, reach, interface), owners in incoming:
+        parsed += 1
+        key = protocol, address, port
+        unique.add(key)
         # Keep each observed process association, including a shared socket with several owners.
-        for process, pid in owners or [('', '')]:
+        for process, _pid in (owners if binding_source == source else []) or [('', '')]:
             purpose, caption = APPLICATIONS.get(process, ('unknown', ''))
-            group_key = process if caption else (process, pid)
+            group_key = process
             group = all_groups.setdefault(group_key, {'process': process, 'category': purpose, 'application': caption,
-                                                       'confirmed_owner': bool(process), 'binds': []})
-            key = protocol, address, port
+                                                       'confirmed_owner': bool(process), 'binds': [],
+                                                       'owner_state': 'observed' if process else owner_state})
             if key in seen[group_key]:
                 continue
             seen[group_key].add(key)
             group['binds'].append({'protocol': protocol, 'address': address, 'port': port, 'reach': reach,
                                    'interface': clean(interface, 40),
                                    'port_hint': '' if caption else PORT_HINTS.get((protocol, port), '')})
-    groups = []
+    groups = {}
     for group in all_groups.values():
         bind_rows = group['binds']
-        # Generic process titles cannot identify a program. Keep separate owners without exposing PIDs.
-        basis = 'Сокет сопоставлен с именем процесса через ss -p.' if group['confirmed_owner'] else (
-            'Ядро показало привязку. Имя процесса недоступно текущему пользователю.')
+        # A visible name identifies the group, not a particular process instance.
+        basis = OWNER_LABELS[group['owner_state']]
         group['basis'] = basis
         group['purpose_confidence'] = 'inferred' if group['application'] else 'unknown'
         group['listens_nonloopback'] = any(row['reach'] != 'loopback' for row in bind_rows)
         group['detail'] = basis
-        row = observation('service_group', source if raw is not None else 'Локальные таблицы сокетов', at, 'self', group)
-        groups.append(row)
-    statuses = [observation('source_status', source, at, 'self',
-                            {'topic': 'socket_attribution', 'status': 'available' if raw is not None else 'unavailable',
-                             'detail': reason if raw is None else 'Сокеты и имена процессов, доступные текущему пользователю.'})]
-    return groups + statuses
+        row = observation('service_group', binding_source, at, 'self', group)
+        groups[row['id']] = row
+    retained = source_rows if limit is None else min(limit, source_rows)
+    counts = {'source_rows': source_rows, 'excluded_invalid': retained - parsed, 'excluded_limit': source_rows - retained,
+              'duplicates': parsed - len(unique), 'excluded_rows': source_rows - len(unique),
+              'exported_bindings': len(unique), 'group_bindings': sum(len(row['binds']) for row in groups.values())}
+    has_owners = any(group['confirmed_owner'] for group in groups.values())
+    state = 'available' if has_owners else 'unavailable' if owner_state != 'not_reported' else 'empty'
+    status = observation('source_status', source, at, 'self', {'topic': 'socket_attribution',
+                         'status': state, 'detail': OWNER_LABELS['observed' if has_owners else owner_state],
+                         'binding_source': binding_source,
+                         'socket_counts': counts})
+    return [*groups.values(), status]
 
 
 def bridge_observations(raw, at, limit=1600):
@@ -201,9 +239,9 @@ def dnsmasq_observations(raw, at, source, limit=1500):
                           'lease_indefinite': expiry == '0'})
 
 
-def deepen(snapshot, run=command, read_file=read, complete=False):
+def deepen(snapshot, run=command, read_file=read, complete=False, read_basic=False):
     at = snapshot['time']
-    observations = service_observations(snapshot, run, None if complete else 2400)
+    observations = service_observations(snapshot, run, None if complete else 2400, read_basic)
     for args, topic, parser, expected in [
         (['bridge', '-j', 'fdb', 'show'], 'bridge_fdb', bridge_observations, list),
         (['lldpcli', '-f', 'json', 'show', 'neighbors'], 'local_lldp', lldp_observations, dict),
